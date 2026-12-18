@@ -75,7 +75,9 @@ struct Settings {
     // Analytics: record per-iteration statistics into Info::trace.
     bool collect_iteration_trace = true;
 
-    // Warm start on subsequent solves (from prior solve or explicit set_warm_start).
+    // Warm start on subsequent solves (auto-captures Solved/AlmostSolved iterates
+    // or uses explicit set_warm_start; falls back to cold start if errored or
+    // hitting MaxIterations with max_iter > 0).
     bool warm_start_enable = false;
     // Adaptive cone-interior shift scale applied to initial residual magnitude.
     double warm_start_shift_scale = 1.0;

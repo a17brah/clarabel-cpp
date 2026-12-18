@@ -110,6 +110,9 @@ void Variables::warm_initialization(const ProblemData& data, CompositeCone& cone
     } else if (m > 0) {
         data.A.gemv(s, x, -1.0, 0.0);
         simd::axpby(1.0, data.b, 1.0, s);
+        for (double& sj : s) {
+            if (!std::isfinite(sj)) sj = 1.0;
+        }
     }
 
     if (has_z) {
@@ -134,7 +137,12 @@ void Variables::warm_initialization(const ProblemData& data, CompositeCone& cone
 
     const double sz = simd::dot(s, z);
     const auto deg = static_cast<double>(cones.degree());
-    kappa = std::max(1e-12, deg > 0.0 ? sz / deg : eff_delta);
+    if (!std::isfinite(sz)) {
+        cones.unit_initialization(z, s);
+        kappa = 1.0;
+    } else {
+        kappa = std::max(1e-12, deg > 0.0 ? sz / deg : eff_delta);
+    }
 }
 
 void Variables::copy_from(const Variables& src) {
@@ -162,7 +170,13 @@ double Variables::barrier(const Variables& step, double alpha, CompositeCone& co
 
 void Variables::unscale(const ProblemData& data, bool is_infeasible) {
     const double denom = is_infeasible ? kappa : tau;
-    if (!(denom > 0.0) || !std::isfinite(denom)) return;
+    if (!(denom > 0.0) || !std::isfinite(denom)) {
+        const double nan = std::numeric_limits<double>::quiet_NaN();
+        std::fill(x.begin(), x.end(), nan);
+        std::fill(z.begin(), z.end(), nan);
+        std::fill(s.begin(), s.end(), nan);
+        return;
+    }
     const double scaleinv = 1.0 / denom;
     const EquilibrationData& eq = data.equilibration;
     const double cinv = 1.0 / eq.c;

@@ -15,31 +15,26 @@ jobs:
       matrix:
         include:
           - name: GCC 14 Release
-            cc: gcc-14
             cxx: g++-14
             pkg: g++-14
             cxxflags: ""
             build_type: Release
           - name: GCC 14 Debug
-            cc: gcc-14
             cxx: g++-14
             pkg: g++-14
             cxxflags: ""
             build_type: Debug
           - name: Clang 19 Release
-            cc: clang-19
             cxx: clang++-19
             pkg: clang-19
             cxxflags: ""
             build_type: Release
           - name: Clang 19 Debug
-            cc: clang-19
             cxx: clang++-19
             pkg: clang-19
             cxxflags: ""
             build_type: Debug
           - name: Clang 18 Release (libc++)
-            cc: clang-18
             cxx: clang++-18
             pkg: clang-18 libc++-18-dev libc++abi-18-dev
             cxxflags: "-stdlib=libc++"
@@ -57,7 +52,6 @@ jobs:
         run: |
           cmake -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} \
-            -DCMAKE_C_COMPILER=${{ matrix.cc }} \
             -DCMAKE_CXX_COMPILER=${{ matrix.cxx }} \
             -DCMAKE_CXX_FLAGS="${{ matrix.cxxflags }}" \
             -DCLARABEL_BUILD_TESTS=ON \
@@ -72,6 +66,23 @@ jobs:
 
       - name: Run example
         run: ./build/clarabel_example
+
+      - if: matrix.name == 'Clang 19 Release'
+        name: Test install & find_package(clarabel)
+        run: |
+          cmake --install build --prefix /tmp/clarabel_inst
+          mkdir -p /tmp/clarabel_consumer && cd /tmp/clarabel_consumer
+          cat > CMakeLists.txt << 'EOF'
+          cmake_minimum_required(VERSION 3.28)
+          project(clarabel_consumer LANGUAGES CXX)
+          find_package(clarabel CONFIG REQUIRED)
+          add_executable(consumer main.cpp)
+          target_link_libraries(consumer PRIVATE clarabel::clarabel)
+          EOF
+          cp "${{ github.workspace }}/examples/example_conic.cpp" main.cpp
+          cmake -B build -G Ninja -DCMAKE_PREFIX_PATH=/tmp/clarabel_inst -DCMAKE_CXX_COMPILER=${{ matrix.cxx }}
+          cmake --build build --parallel
+          ./build/consumer
 
   linux-lint:
     name: Lint (clang-format & clang-tidy)
@@ -93,7 +104,6 @@ jobs:
         run: |
           cmake -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_C_COMPILER=clang-19 \
             -DCMAKE_CXX_COMPILER=clang++-19 \
             -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
             -DCLARABEL_BUILD_TESTS=ON \
@@ -138,7 +148,6 @@ jobs:
         run: |
           cmake -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} \
-            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
             -DCLARABEL_BUILD_TESTS=ON \
             -DCLARABEL_BUILD_BENCHMARKS=ON \
             -DCLARABEL_BUILD_EXAMPLES=ON
@@ -188,3 +197,21 @@ jobs:
 
       - name: Run example
         run: .\build\${{ matrix.preset }}\clarabel_example.exe
+
+      - if: matrix.name == 'Clang Release'
+        name: Test install & find_package(clarabel)
+        run: |
+          cmake --install build/clang-release --prefix "${{ runner.temp }}\clarabel_inst"
+          $consumer = "${{ runner.temp }}\clarabel_consumer"
+          New-Item -ItemType Directory -Force -Path $consumer | Out-Null
+          @"
+          cmake_minimum_required(VERSION 3.28)
+          project(clarabel_consumer LANGUAGES CXX)
+          find_package(clarabel CONFIG REQUIRED)
+          add_executable(consumer main.cpp)
+          target_link_libraries(consumer PRIVATE clarabel::clarabel)
+          "@ | Set-Content "$consumer\CMakeLists.txt"
+          Copy-Item "${{ github.workspace }}\examples\example_conic.cpp" "$consumer\main.cpp"
+          cmake -S $consumer -B "$consumer\build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="${{ runner.temp }}\clarabel_inst" -DCMAKE_CXX_COMPILER=clang++
+          cmake --build "$consumer\build" --parallel
+          & "$consumer\build\consumer.exe"

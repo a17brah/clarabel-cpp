@@ -326,19 +326,24 @@ void symmetric_eigenvalues_inplace(Matrix& M, std::vector<double>& out) {
 
     double max_abs = 0.0;
     for (std::size_t i = 0; i < n; ++i) {
-        max_abs = std::max(max_abs, std::abs(M(i, i)));
+        const double diag_val = M(i, i);
+        if (!std::isfinite(diag_val)) {
+            std::fill(out.begin(), out.end(), std::numeric_limits<double>::quiet_NaN());
+            return;
+        }
+        max_abs = std::max(max_abs, std::abs(diag_val));
         for (std::size_t j = i + 1; j < n; ++j) {
             const double avg = 0.5 * (M(i, j) + M(j, i));
+            if (!std::isfinite(avg)) {
+                std::fill(out.begin(), out.end(), std::numeric_limits<double>::quiet_NaN());
+                return;
+            }
             M(i, j) = avg;
             M(j, i) = avg;
             max_abs = std::max(max_abs, std::abs(avg));
         }
     }
     if (max_abs == 0.0) return;
-    if (!std::isfinite(max_abs)) {
-        for (std::size_t i = 0; i < n; ++i) out[i] = std::numeric_limits<double>::quiet_NaN();
-        return;
-    }
     const double inv_scale = 1.0 / max_abs;
     if (inv_scale != 1.0) {
         for (double& v : M.data) v *= inv_scale;
@@ -371,9 +376,7 @@ void symmetric_eigenvalues_inplace(Matrix& M, std::vector<double>& out) {
                 mq[q] += h;
                 mq[p] = 0.0;
                 mp[q] = 0.0;
-                // Maintain upper triangle cleanly; mirror lower only when needed:
-                // Actually maintaining full symmetry on k!=p,q keeps upper/lower synced,
-                // or we can index upper triangle only! Let's update upper-triangle-only:
+                // Maintain full symmetry across k != p, q for subsequent sweeps.
                 for (std::size_t k = 0; k < p; ++k) {
                     const double mkp = mp[k];
                     const double mkq = mq[k];

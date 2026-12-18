@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 
 #include "algebra/scalar.hpp"
@@ -92,6 +93,9 @@ CscMatrix CscMatrix::from_triplets(std::size_t m, std::size_t n, std::span<const
 
 CscMatrix CscMatrix::from_dense_colmajor(std::span<const double> data, std::size_t m,
                                          std::size_t n) {
+    if (m != 0 && n > std::numeric_limits<std::size_t>::max() / m) {
+        throw std::invalid_argument("CscMatrix::from_dense_colmajor: dimension overflow");
+    }
     if (data.size() != m * n) {
         throw std::invalid_argument("CscMatrix::from_dense_colmajor: dimension mismatch");
     }
@@ -107,6 +111,9 @@ CscMatrix CscMatrix::from_dense_colmajor(std::span<const double> data, std::size
 }
 
 CscMatrix CscMatrix::from_rows(std::span<const double> rowmajor, std::size_t m, std::size_t n) {
+    if (m != 0 && n > std::numeric_limits<std::size_t>::max() / m) {
+        throw std::invalid_argument("CscMatrix::from_rows: dimension overflow");
+    }
     if (rowmajor.size() != m * n) {
         throw std::invalid_argument("CscMatrix::from_rows: dimension mismatch");
     }
@@ -120,7 +127,9 @@ CscMatrix CscMatrix::from_rows(std::span<const double> rowmajor, std::size_t m, 
 }
 
 CscMatrix CscMatrix::vcat(const CscMatrix& top, const CscMatrix& bottom) {
-    assert(top.ncols == bottom.ncols);
+    if (top.ncols != bottom.ncols) {
+        throw std::invalid_argument("CscMatrix::vcat: column count mismatch");
+    }
     CscMatrix out;
     out.nrows = top.nrows + bottom.nrows;
     out.ncols = top.ncols;
@@ -171,6 +180,9 @@ bool CscMatrix::check_equal_sparsity(const CscMatrix& other) const {
 }
 
 std::pair<std::size_t, std::size_t> CscMatrix::index_to_coord(std::size_t idx) const {
+    if (idx >= nzval.size() || colptr.size() != ncols + 1) {
+        throw std::out_of_range("CscMatrix::index_to_coord: index out of range");
+    }
     // Find the column containing idx.
     auto it = std::upper_bound(colptr.begin(), colptr.end(), idx);
     std::size_t col = static_cast<std::size_t>(it - colptr.begin()) - 1;
@@ -229,7 +241,9 @@ std::size_t CscMatrix::dropzeros() {
 }
 
 CscMatrix CscMatrix::select_rows(const std::vector<bool>& keep) const {
-    assert(keep.size() == nrows);
+    if (keep.size() != nrows) {
+        throw std::invalid_argument("CscMatrix::select_rows: keep size mismatch");
+    }
     std::vector<std::size_t> new_index(nrows, 0);
     std::size_t count = 0;
     for (std::size_t i = 0; i < nrows; ++i) {
@@ -423,6 +437,8 @@ void CscMatrix::lrscale_col_norms(std::span<const double> l, std::span<const dou
 
 void CscMatrix::gemv(std::span<double> y, std::span<const double> x, double alpha,
                      double beta) const {
+    assert(y.size() == nrows && x.size() == ncols);
+    assert(y.empty() || x.empty() || y.data() != x.data());
     const std::size_t m = nrows;
     double* CLARABEL_RESTRICT yp = y.data();
     const double* CLARABEL_RESTRICT xp = x.data();
@@ -447,6 +463,8 @@ void CscMatrix::gemv(std::span<double> y, std::span<const double> x, double alph
 
 void CscMatrix::tgemv(std::span<double> y, std::span<const double> x, double alpha,
                       double beta) const {
+    assert(y.size() == ncols && x.size() == nrows);
+    assert(y.empty() || x.empty() || y.data() != x.data());
     double* CLARABEL_RESTRICT yp = y.data();
     const double* CLARABEL_RESTRICT xp = x.data();
     const std::size_t* CLARABEL_RESTRICT cp = colptr.data();
@@ -476,6 +494,8 @@ void CscMatrix::tgemv(std::span<double> y, std::span<const double> x, double alp
 
 void CscMatrix::symv_upper(std::span<double> y, std::span<const double> x, double alpha,
                            double beta) const {
+    assert(nrows == ncols && y.size() == nrows && x.size() == ncols);
+    assert(y.empty() || x.empty() || y.data() != x.data());
     const std::size_t n = nrows;
     double* CLARABEL_RESTRICT yp = y.data();
     const double* CLARABEL_RESTRICT xp = x.data();
@@ -506,6 +526,7 @@ void CscMatrix::symv_upper(std::span<double> y, std::span<const double> x, doubl
 }
 
 double CscMatrix::quad_form(std::span<const double> x, std::span<const double> y) const {
+    assert(nrows == ncols && x.size() == nrows && y.size() == ncols);
     const std::size_t* CLARABEL_RESTRICT cp = colptr.data();
     const std::size_t* CLARABEL_RESTRICT rv = rowval.data();
     const double* CLARABEL_RESTRICT nz = nzval.data();

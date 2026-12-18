@@ -10,7 +10,6 @@
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
         "CMAKE_CXX_COMPILER": "clang++",
-        "CMAKE_C_COMPILER": "clang",
         "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
         "CLARABEL_BUILD_TESTS": "ON",
         "CLARABEL_BUILD_BENCHMARKS": "ON",
@@ -25,7 +24,6 @@
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Debug",
         "CMAKE_CXX_COMPILER": "clang++",
-        "CMAKE_C_COMPILER": "clang",
         "CLARABEL_BUILD_TESTS": "ON",
         "CLARABEL_BUILD_BENCHMARKS": "ON",
         "CLARABEL_BUILD_EXAMPLES": "ON"

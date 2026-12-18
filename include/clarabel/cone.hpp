@@ -1,6 +1,8 @@
 #pragma once
 
 #include <cstddef>
+#include <limits>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -62,25 +64,40 @@ struct ConeSpec {
         return c;
     }
 
-    static constexpr std::size_t triangular_number(std::size_t k) { return (k * (k + 1)) >> 1; }
+    static constexpr std::optional<std::size_t> checked_triangular_number(std::size_t k) noexcept {
+        constexpr std::size_t kMax = std::numeric_limits<std::size_t>::max();
+        if (k == kMax) return std::nullopt;
+        const std::size_t a = (k % 2 == 0) ? (k / 2) : k;
+        const std::size_t b = (k % 2 == 0) ? (k + 1) : ((k + 1) / 2);
+        if (a > 0 && b > kMax / a) return std::nullopt;
+        return a * b;
+    }
 
-    std::size_t numel() const {
+    static constexpr std::size_t triangular_number(std::size_t k) noexcept {
+        return checked_triangular_number(k).value_or(0);
+    }
+
+    std::optional<std::size_t> checked_numel() const noexcept {
         switch (type) {
             case ConeType::Zero:
             case ConeType::Nonnegative:
             case ConeType::SecondOrder:
                 return dim;
             case ConeType::Exponential:
-                return 3;
             case ConeType::Power:
-                return 3;
-            case ConeType::GenPower:
+                return std::size_t{3};
+            case ConeType::GenPower: {
+                constexpr std::size_t kMax = std::numeric_limits<std::size_t>::max();
+                if (dim2 > kMax - alphas.size()) return std::nullopt;
                 return alphas.size() + dim2;
+            }
             case ConeType::PsdTriangle:
-                return triangular_number(dim);
+                return checked_triangular_number(dim);
         }
-        return 0;
+        return std::size_t{0};
     }
+
+    std::size_t numel() const noexcept { return checked_numel().value_or(0); }
 
     const char* tag() const {
         switch (type) {

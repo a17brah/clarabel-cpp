@@ -12,12 +12,19 @@
 //   5. A 1-thread pool runs inline. Spawned workers pin to P-cores on hybrid
 //      CPUs; the caller stays unpinned.
 
+#ifdef __linux__
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#endif
+
 #include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <span>
 #include <thread>
@@ -37,6 +44,7 @@
 #include <pthread.h>
 #include <sched.h>
 #include <fstream>
+#include <map>
 #include <string>
 #endif
 
@@ -61,6 +69,12 @@ namespace detail {
 struct CoreTopology {
     std::vector<unsigned> p_core_indices;
     unsigned p_core_threads = 0;
+#ifdef _WIN32
+    WORD p_core_group = 0;
+    KAFFINITY p_core_phys_mask = 0;
+    KAFFINITY p_core_all_mask = 0;
+    bool uniform_group = false;
+#endif
 };
 
 inline CoreTopology detect_core_topology() {
@@ -87,7 +101,6 @@ inline CoreTopology detect_core_topology() {
         }
         offset += info->Size;
     }
-    if (max_eff == 0) return topo;
     std::vector<std::vector<unsigned>> by_core;
     offset = 0;
     while (offset < len) {
@@ -109,47 +122,118 @@ inline CoreTopology detect_core_topology() {
         }
         offset += info->Size;
     }
+    if (by_core.empty()) return topo;
+    topo.p_core_threads = static_cast<unsigned>(by_core.size());
+    // Compute a single-group P-core bitmask when all P-cores live in one group
+    // so workers stay off E-cores without deadlocking on one occupied CPU.
+    topo.uniform_group = true;
+    bool group_set = false;
+    for (const auto& core : by_core) {
+        for (std::size_t idx = 0; idx < core.size(); ++idx) {
+            const unsigned lcpu = core[idx];
+            const auto grp = static_cast<WORD>(lcpu / 64u);
+            const unsigned bit = lcpu % 64u;
+            if (!group_set) {
+                topo.p_core_group = grp;
+                group_set = true;
+            } else if (grp != topo.p_core_group) {
+                topo.uniform_group = false;
+            }
+            if (bit < static_cast<unsigned>(sizeof(KAFFINITY) * 8)) {
+                const KAFFINITY mask_bit = KAFFINITY{1} << bit;
+                topo.p_core_all_mask |= mask_bit;
+                if (idx == 0) topo.p_core_phys_mask |= mask_bit;
+            }
+        }
+    }
+    // Order one logical CPU per physical core with core 0 placed last so worker
+    // threads 1..(k-1) avoid colliding with the unpinned caller on physical core 0.
     for (std::size_t depth = 0;; ++depth) {
         bool any = false;
-        for (const auto& core : by_core) {
-            if (depth < core.size()) {
-                topo.p_core_indices.push_back(core[depth]);
-                ++topo.p_core_threads;
+        for (std::size_t c = 1; c < by_core.size(); ++c) {
+            if (depth < by_core[c].size()) {
+                topo.p_core_indices.push_back(by_core[c][depth]);
                 any = true;
             }
+        }
+        if (depth < by_core[0].size()) {
+            topo.p_core_indices.push_back(by_core[0][depth]);
+            any = true;
         }
         if (!any) break;
     }
 #elif defined(__linux__)
     unsigned logical = std::thread::hardware_concurrency();
-    std::vector<std::pair<unsigned, unsigned>> cpu_freq;
+    struct CpuInfo {
+        unsigned cpu = 0;
+        unsigned freq = 1;
+        unsigned pkg = 0;
+        unsigned core_id = 0;
+    };
+    std::vector<CpuInfo> infos;
+    infos.reserve(logical);
     unsigned max_freq = 0;
-    unsigned min_freq = std::numeric_limits<unsigned>::max();
     for (unsigned cpu = 0; cpu < logical; ++cpu) {
-        std::string path =
-            "/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/cpufreq/base_frequency";
-        std::ifstream f(path);
-        unsigned freq = 0;
-        if (f) f >> freq;
-        if (freq == 0) return topo;
-        cpu_freq.emplace_back(cpu, freq);
-        if (freq > max_freq) max_freq = freq;
-        if (freq < min_freq) min_freq = freq;
-    }
-    // Only pin selectively on heterogeneous (hybrid P/E) CPUs.
-    if (min_freq == max_freq) return topo;
-    for (const auto& [cpu, freq] : cpu_freq) {
-        if (freq == max_freq) {
-            topo.p_core_indices.push_back(cpu);
-            ++topo.p_core_threads;
+        CpuInfo ci;
+        ci.cpu = cpu;
+        ci.core_id = cpu;
+        std::string base = "/sys/devices/system/cpu/cpu" + std::to_string(cpu);
+        {
+            std::ifstream f(base + "/cpufreq/base_frequency");
+            unsigned freq = 0;
+            if (f >> freq && freq > 0) ci.freq = freq;
         }
+        {
+            std::ifstream f(base + "/topology/physical_package_id");
+            unsigned pkg = 0;
+            if (f >> pkg) ci.pkg = pkg;
+        }
+        {
+            std::ifstream f(base + "/topology/core_id");
+            unsigned cid = 0;
+            if (f >> cid) ci.core_id = cid;
+        }
+        max_freq = std::max(max_freq, ci.freq);
+        infos.push_back(ci);
+    }
+    if (infos.empty()) return topo;
+    std::map<std::pair<unsigned, unsigned>, std::vector<unsigned>> by_core_map;
+    for (const auto& ci : infos) {
+        if (ci.freq == max_freq) {
+            by_core_map[{ci.pkg, ci.core_id}].push_back(ci.cpu);
+        }
+    }
+    std::vector<std::vector<unsigned>> by_core;
+    by_core.reserve(by_core_map.size());
+    for (auto& [key, cpus] : by_core_map) by_core.push_back(std::move(cpus));
+    if (by_core.empty()) return topo;
+    topo.p_core_threads = static_cast<unsigned>(by_core.size());
+    for (std::size_t depth = 0;; ++depth) {
+        bool any = false;
+        for (std::size_t c = 1; c < by_core.size(); ++c) {
+            if (depth < by_core[c].size()) {
+                topo.p_core_indices.push_back(by_core[c][depth]);
+                any = true;
+            }
+        }
+        if (depth < by_core[0].size()) {
+            topo.p_core_indices.push_back(by_core[0][depth]);
+            any = true;
+        }
+        if (!any) break;
     }
 #endif
     return topo;
 }
 
-inline const CoreTopology& cached_core_topology() {
-    static const CoreTopology topo = detect_core_topology();
+inline const CoreTopology& cached_core_topology() noexcept {
+    static const CoreTopology topo = []() noexcept -> CoreTopology {
+        try {
+            return detect_core_topology();
+        } catch (...) {
+            return CoreTopology{};
+        }
+    }();
     return topo;
 }
 
@@ -173,38 +257,61 @@ inline void pin_to_cpu([[maybe_unused]] unsigned logical_cpu) {
 #endif
 }
 
+inline void pin_to_p_core_mask(unsigned nthreads) {
+#ifdef _WIN32
+    const auto& topo = cached_core_topology();
+    if (!topo.uniform_group || topo.p_core_all_mask == 0) return;
+    const KAFFINITY mask =
+        nthreads <= topo.p_core_threads ? topo.p_core_phys_mask : topo.p_core_all_mask;
+    if (mask == 0) return;
+    GROUP_AFFINITY ga{};
+    ga.Mask = mask;
+    ga.Group = topo.p_core_group;
+    SetThreadGroupAffinity(GetCurrentThread(), &ga, nullptr);
+#elif defined(__linux__)
+    const auto& topo = cached_core_topology();
+    if (topo.p_core_indices.empty()) return;
+    cpu_set_t cpuset;
+    CPU_ZERO(&cpuset);
+    const std::size_t limit =
+        nthreads <= topo.p_core_threads ? topo.p_core_threads : topo.p_core_indices.size();
+    bool any = false;
+    for (std::size_t i = 0; i < std::min(limit, topo.p_core_indices.size()); ++i) {
+        const unsigned cpu = topo.p_core_indices[i];
+        if (cpu < static_cast<unsigned>(CPU_SETSIZE)) {
+            CPU_SET(cpu, &cpuset);
+            any = true;
+        }
+    }
+    if (any) pthread_setaffinity_np(pthread_self(), sizeof(cpu_set_t), &cpuset);
+#else
+    (void)nthreads;
+#endif
+}
+
 }  // namespace detail
 
 class ThreadPool {
 public:
-    // Thread count for compute-bound work: P-core logical threads on Intel
-    // hybrid CPUs, else hardware_concurrency().
+    // Default thread count: physical P-core count capped at 4 so cone-heavy
+    // problems scale without cross-core saturation or E-core/SMT contention.
     static unsigned optimal_threads() {
         unsigned logical = std::thread::hardware_concurrency();
         if (logical == 0) return 4;
         const auto& topo = detail::cached_core_topology();
-        return topo.p_core_threads > 0 ? topo.p_core_threads : logical;
+        const unsigned phys = topo.p_core_threads > 0 ? topo.p_core_threads : logical;
+        return std::min(phys, 4u);
     }
 
-    explicit ThreadPool(unsigned nthreads)
-        : ThreadPool(nthreads, detail::cached_core_topology().p_core_indices) {}
+    explicit ThreadPool(unsigned nthreads) : n_(nthreads < 1 ? 1 : nthreads), use_topo_mask_(true) {
+        start_workers();
+    }
 
-    // Worker t pins to pin_cpus[t % size]; an empty list leaves workers on the
-    // creating thread's affinity mask.
+    // Worker t (1..n-1) pins to pin_cpus[(t - 1) % size]; an empty list leaves
+    // workers unpinned.
     ThreadPool(unsigned nthreads, std::span<const unsigned> pin_cpus)
         : n_(nthreads < 1 ? 1 : nthreads), pin_cpus_(pin_cpus.begin(), pin_cpus.end()) {
-        workers_.reserve(n_ - 1);
-        try {
-            for (unsigned t = 1; t < n_; ++t) {
-                workers_.emplace_back([this, t] {
-                    if (!pin_cpus_.empty()) detail::pin_to_cpu(pin_cpus_[t % pin_cpus_.size()]);
-                    worker_main(t);
-                });
-            }
-        } catch (...) {
-            stop_workers();
-            throw;
-        }
+        start_workers();
     }
 
     ~ThreadPool() { stop_workers(); }
@@ -262,7 +369,8 @@ private:
                 (*cx.f)(b, e);
             }
         };
-        launch(nchunks, dynamic ? std::size_t{1} : std::size_t{0}, trampoline, &ctx);
+        launch(nchunks, dynamic ? std::size_t{1} : std::size_t{0}, trampoline, &ctx,
+               static_cast<unsigned>(std::min<std::size_t>(n_, nchunks)));
     }
 
     using WorkFn = void (*)(const void*, unsigned, std::size_t, std::size_t);
@@ -284,16 +392,18 @@ private:
         NestedGuard& operator=(const NestedGuard&) = delete;
     };
 
-    void launch(std::size_t count, std::size_t grain, WorkFn fn, void* ctx) {
+    void launch(std::size_t count, std::size_t grain, WorkFn fn, void* ctx,
+                unsigned active_workers) {
         std::scoped_lock<std::mutex> job_lock(job_mutex_);
         work_ctx_ = ctx;
         work_fn_ = fn;
         count_ = count;
         grain_ = grain;
+        active_n_ = active_workers;
         next_.store(0, std::memory_order_relaxed);
         err_claimed_.store(false, std::memory_order_relaxed);
         eptr_ = nullptr;
-        remaining_.store(n_ - 1, std::memory_order_relaxed);
+        remaining_.store(active_workers - 1, std::memory_order_relaxed);
         epoch_.fetch_add(1, std::memory_order_release);
         epoch_.notify_all();
 
@@ -335,7 +445,7 @@ private:
                 invoke(tid, i, e);
             }
         }
-        const std::size_t chunk = (count_ + n_ - 1) / n_;
+        const std::size_t chunk = (count_ + active_n_ - 1) / active_n_;
         const std::size_t start = tid * chunk;
         const std::size_t end = start + chunk < count_ ? start + chunk : count_;
         if (start >= end) return;
@@ -357,8 +467,31 @@ private:
             }
             seen = g;
             if (shutdown_.load(std::memory_order_relaxed)) return;
-            run_range(tid);
-            if (remaining_.fetch_sub(1, std::memory_order_release) == 1) remaining_.notify_all();
+            if (tid < active_n_) {
+                run_range(tid);
+                if (remaining_.fetch_sub(1, std::memory_order_release) == 1) {
+                    remaining_.notify_all();
+                }
+            }
+        }
+    }
+
+    void start_workers() {
+        workers_.reserve(n_ - 1);
+        try {
+            for (unsigned t = 1; t < n_; ++t) {
+                workers_.emplace_back([this, t] {
+                    if (use_topo_mask_) {
+                        detail::pin_to_p_core_mask(n_);
+                    } else if (!pin_cpus_.empty()) {
+                        detail::pin_to_cpu(pin_cpus_[(t - 1) % pin_cpus_.size()]);
+                    }
+                    worker_main(t);
+                });
+            }
+        } catch (...) {
+            stop_workers();
+            throw;
         }
     }
 
@@ -373,6 +506,7 @@ private:
 
     const unsigned n_;
     std::vector<unsigned> pin_cpus_;
+    bool use_topo_mask_ = false;
 
     std::mutex job_mutex_;
     alignas(64) std::atomic<std::uint64_t> epoch_{0};
@@ -381,6 +515,7 @@ private:
     WorkFn work_fn_{nullptr};
     std::size_t count_{0};
     std::size_t grain_{0};
+    unsigned active_n_{1};
     std::atomic<bool> shutdown_{false};
     alignas(64) std::atomic<std::size_t> next_{0};
     alignas(64) std::atomic<bool> err_claimed_{false};

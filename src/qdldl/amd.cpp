@@ -1,8 +1,9 @@
 // Port of the AMD ordering algorithm used by Clarabel (crate `amd` 0.2.2,
 // itself a port of SuiteSparse AMD).
-// Copyright (c) 1996-2015 Timothy A. Davis, Patrick R. Amestoy and Iain S.
-// Duff. Copyright (c) 2011-2021 Richard Lincoln. All Rights Reserved.
-// Distributed under the BSD-3 license inherited from SuiteSparse AMD.
+// Copyright (c) 1996-2015 Timothy A. Davis, Patrick R. Amestoy and Iain S. Duff.
+// Copyright (c) 2011-2022 Richard W. Lincoln. All Rights Reserved.
+// Distributed under the BSD-3 license inherited from SuiteSparse AMD
+// (full license text in THIRD_PARTY_NOTICES.md).
 
 #include "qdldl/amd.hpp"
 
@@ -720,9 +721,7 @@ void amd_2(std::size_t un, I* pe, I* iw, std::make_unsigned_t<I>* len, std::size
         }
     }
 
-    // Reuse degree/w/last/next? Need 4*un I space: head/last + degree/w not enough, use 4*un I
-    // buffer. Actually we only need order[un] + 3*un scratch, and w (size U) + head/last/degree can
-    // be reused if sizeof(U)==sizeof(I)! Using a single 4*un I vector is clean and safe.
+    // Allocate a single 4*un workspace buffer for head/last/next/w.
     std::vector<I> post_buf(4 * un);
     I* order = post_buf.data();
     postorder<I>(un, pe, nv, e_len, order, post_buf.data() + un);

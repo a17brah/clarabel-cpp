@@ -68,6 +68,31 @@ inline void normalize3(double a[3]) {
     a[2] *= inv;
 }
 
+inline bool exp_is_primal_feasible(const double s[3]) noexcept {
+    if (std::isfinite(s[0]) && std::isfinite(s[1]) && std::isfinite(s[2]) && s[2] > 0.0 &&
+        s[1] > 0.0) {
+        const double res = s[1] * logsafe(s[2] / s[1]) - s[0];
+        if (res > 0.0) return true;
+    }
+    return false;
+}
+
+inline bool exp_is_dual_feasible(const double z[3]) noexcept {
+    if (std::isfinite(z[0]) && std::isfinite(z[1]) && std::isfinite(z[2]) && z[2] > 0.0 &&
+        z[0] < 0.0) {
+        const double res = z[1] - z[0] - z[0] * logsafe(-z[2] / z[0]);
+        if (res > 0.0) return true;
+    }
+    return false;
+}
+
+inline bool dense_sym3_is_finite(const DenseSym3& sym) noexcept {
+    for (double v : sym.data) {
+        if (!std::isfinite(v)) return false;
+    }
+    return true;
+}
+
 inline bool power_cone_feasible(const double x[3], double alpha, double d0, double d1) {
     // NOLINTNEXTLINE(readability-simplify-boolean-expr)
     if (!(x[0] > 0.0 && x[1] > 0.0) || !std::isfinite(x[0]) || !std::isfinite(x[1]) ||
@@ -333,6 +358,10 @@ bool ExponentialCone::update_scaling(std::span<const double> s, std::span<const 
     if (!is_primal_feasible(sv) || !is_dual_feasible(zv)) return false;
     update_dual_grad_H(zv);
     update_Hs(sv, zv, mu, strategy);
+    if (!dense_sym3_is_finite(Hs_) || !std::isfinite(grad_[0]) || !std::isfinite(grad_[1]) ||
+        !std::isfinite(grad_[2])) {
+        return false;
+    }
     z_[0] = z[0];
     z_[1] = z[1];
     z_[2] = z[2];
@@ -438,19 +467,11 @@ double ExponentialCone::compute_barrier(std::span<const double> z, std::span<con
 }
 
 bool ExponentialCone::is_primal_feasible(const double s[3]) const {
-    if (s[2] > 0.0 && s[1] > 0.0) {
-        const double res = s[1] * logsafe(s[2] / s[1]) - s[0];
-        if (res > 0.0) return true;
-    }
-    return false;
+    return exp_is_primal_feasible(s);
 }
 
 bool ExponentialCone::is_dual_feasible(const double z[3]) const {
-    if (z[2] > 0.0 && z[0] < 0.0) {
-        const double res = z[1] - z[0] - z[0] * logsafe(-z[2] / z[0]);
-        if (res > 0.0) return true;
-    }
-    return false;
+    return exp_is_dual_feasible(z);
 }
 
 double ExponentialCone::barrier_primal(const double s[3]) const {
@@ -619,7 +640,8 @@ bool PowerCone::update_scaling(std::span<const double> s, std::span<const double
     z_[0] = z[0];
     z_[1] = z[1];
     z_[2] = z[2];
-    return std::isfinite(grad_[0]) && std::isfinite(grad_[1]) && std::isfinite(grad_[2]);
+    return dense_sym3_is_finite(Hs_) && std::isfinite(grad_[0]) && std::isfinite(grad_[1]) &&
+           std::isfinite(grad_[2]);
 }
 
 void PowerCone::get_Hs(std::span<double> Hsblock) const {
@@ -830,12 +852,14 @@ void PowerCone::gradient_primal(const double s[3], double g[3]) const {
 
 GenPowerCone::GenPowerCone(std::vector<double> alpha, std::size_t dim2)
     : alpha_(std::move(alpha)), dim1_(alpha_.size()), dim2_(dim2) {
+#ifndef NDEBUG
     double sum = 0.0;
     for (double a : alpha_) {
-        if (!(a > 0.0)) std::abort();
+        assert(a > 0.0);
         sum += a;
     }
-    if (!(std::abs(1.0 - sum) <= 1e-10)) std::abort();
+    assert(std::abs(1.0 - sum) <= 1e-10);
+#endif
     const std::size_t dim = dim1_ + dim2_;
     grad_.assign(dim, 0.0);
     z_.assign(dim, 0.0);
@@ -900,9 +924,16 @@ bool GenPowerCone::update_scaling(std::span<const double>, std::span<const doubl
                                   ScalingStrategy) {
     if (!is_dual_feasible(z)) return false;
     update_dual_grad_H(z);
+    if (!std::isfinite(d2_)) return false;
+    for (double d : d1_) {
+        if (!std::isfinite(d)) return false;
+    }
+    for (double g : grad_) {
+        if (!std::isfinite(g)) return false;
+    }
     mu_ = mu;
     std::copy(z.begin(), z.end(), z_.begin());
-    return std::isfinite(d2_);
+    return true;
 }
 
 void GenPowerCone::get_Hs(std::span<double> Hsblock) const {
@@ -1110,12 +1141,21 @@ ExpConeBatch::ExpConeBatch(std::size_t n)
 bool ExpConeBatch::update_scaling(const double* s, const double* z, double mu,
                                   ScalingStrategy strategy, ThreadPool* pool, bool parallel,
                                   std::size_t grain) {
+    for (std::size_t i = 0; i < n_; ++i) {
+        if (!exp_is_primal_feasible(s + 3 * i) || !exp_is_dual_feasible(z + 3 * i)) return false;
+    }
     if (parallel) {
         pool->parallel_for(n_, grain, [&](std::size_t b, std::size_t e) {
             g_exp_kernels.update_scaling(*this, b, e, s, z, mu, strategy);
         });
     } else {
         g_exp_kernels.update_scaling(*this, 0, n_, s, z, mu, strategy);
+    }
+    for (std::size_t f = 6; f < 15; ++f) {
+        const double* fp = field(f);
+        for (std::size_t i = 0; i < n_; ++i) {
+            if (!std::isfinite(fp[i])) return false;
+        }
     }
     return true;
 }

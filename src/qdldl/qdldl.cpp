@@ -195,8 +195,11 @@ bool QdldlFactorization::init(const CscMatrix& Ain, const Settings& opts) {
     regularize_delta_ = opts.regularize_delta;
     is_symbolic_ = opts.logical;
 
+    if (opts.has_dsigns && opts.dsigns.size() != n) return false;
+
     if (opts.has_perm) {
         if (opts.perm.size() != n || !invert_perm(opts.perm, perm_, iperm_)) return false;
+        amd_info_ = amd::Info{};
     } else {
         amd::OrderResult res = amd::order(n, Ain.colptr, Ain.rowval, 10.0 * opts.amd_dense_scale);
         perm_.resize(n);
@@ -205,6 +208,7 @@ bool QdldlFactorization::init(const CscMatrix& Ain, const Settings& opts) {
             perm_[i] = static_cast<std::uint32_t>(res.perm[i]);
             iperm_[i] = static_cast<std::uint32_t>(res.iperm[i]);
         }
+        amd_info_ = res.info;
     }
 
     permute_symmetric(Ain, iperm_, Ap_, Ai_, Ax_, offdiag_end_, AtoPAPt_);
@@ -213,7 +217,7 @@ bool QdldlFactorization::init(const CscMatrix& Ain, const Settings& opts) {
     if (opts.has_dsigns) {
         for (std::size_t i = 0; i < n; ++i) {
             const std::size_t orig = perm_[i];
-            if (orig < opts.dsigns.size()) dsigns_[i] = static_cast<double>(opts.dsigns[orig]);
+            dsigns_[i] = static_cast<double>(opts.dsigns[orig]);
         }
     }
 

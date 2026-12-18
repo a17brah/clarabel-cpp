@@ -29,10 +29,18 @@ public:
     static CscMatrix zeros(std::size_t m, std::size_t n);
     static CscMatrix identity(std::size_t n);
     static CscMatrix spalloc(std::size_t m, std::size_t n, std::size_t nnz);
+    /// Construct from triplets, summing duplicates; throws std::invalid_argument on out-of-range
+    /// indices.
     static CscMatrix from_triplets(std::size_t m, std::size_t n, std::span<const Triplet> trips);
+    /// Construct from dense column-major data; throws std::invalid_argument on size mismatch or
+    /// overflow.
     static CscMatrix from_dense_colmajor(std::span<const double> data, std::size_t m,
                                          std::size_t n);
+    /// Construct from dense row-major data; throws std::invalid_argument on size mismatch or
+    /// overflow.
     static CscMatrix from_rows(std::span<const double> rowmajor, std::size_t m, std::size_t n);
+    /// Vertically concatenate top and bottom; throws std::invalid_argument on column count
+    /// mismatch.
     static CscMatrix vcat(const CscMatrix& top, const CscMatrix& bottom);
 
     std::size_t nnz() const { return nzval.size(); }
@@ -41,10 +49,12 @@ public:
     bool check_format() const;
     bool check_equal_sparsity(const CscMatrix& other) const;
 
+    /// Map nonzero index to (row, col); throws std::out_of_range if idx >= nzval.size().
     std::pair<std::size_t, std::size_t> index_to_coord(std::size_t idx) const;
 
     CscMatrix to_triu() const;
     std::size_t dropzeros();
+    /// Filter rows by boolean mask; throws std::invalid_argument if keep.size() != nrows.
     CscMatrix select_rows(const std::vector<bool>& keep) const;
     CscMatrix transpose() const;
 

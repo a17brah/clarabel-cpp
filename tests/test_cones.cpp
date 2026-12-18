@@ -807,3 +807,70 @@ TEST_CASE("dense svd and symmetric_eigenvalues scaling and edge cases") {
               doctest::Approx(0.5 * (5.0 - std::sqrt(5.0)) * 1.0e-150).epsilon(1e-10));
     }
 }
+
+TEST_CASE("cone validation: exp batch scaling parity, psd nan step_length, warm_shift inf/nan") {
+    const double nan_val = std::numeric_limits<double>::quiet_NaN();
+    const double inf_val = std::numeric_limits<double>::infinity();
+
+    // ExpConeBatch::update_scaling must reject infeasible and non-finite (s, z) just like scalar.
+    {
+        const std::size_t n = 3;
+        std::vector<double> s = {-1.0, 1.0, 2.0, -1.0, 1.0, 2.0, -1.0, 1.0, 2.0};
+        std::vector<double> z = {-1.0, 1.0, 2.0, -1.0, 1.0, 2.0, -1.0, 1.0, 2.0};
+        ExpConeBatch batch(n);
+        REQUIRE(batch.update_scaling(s.data(), z.data(), 1.0, ScalingStrategy::PrimalDual, nullptr,
+                                     false, 1));
+
+        std::vector<double> s_infeas = s;
+        s_infeas[3 * 1 + 0] = 5.0;  // infeasible 2nd cone
+        CHECK(!batch.update_scaling(s_infeas.data(), z.data(), 1.0, ScalingStrategy::PrimalDual,
+                                    nullptr, false, 1));
+
+        std::vector<double> z_infeas = z;
+        z_infeas[3 * 2 + 0] = 1.0;  // dual infeasible 3rd cone
+        CHECK(!batch.update_scaling(s.data(), z_infeas.data(), 1.0, ScalingStrategy::Dual, nullptr,
+                                    false, 1));
+
+        std::vector<double> s_nan = s;
+        s_nan[3 * 1 + 2] = nan_val;
+        CHECK(!batch.update_scaling(s_nan.data(), z.data(), 1.0, ScalingStrategy::PrimalDual,
+                                    nullptr, false, 1));
+
+        std::vector<double> z_inf = z;
+        z_inf[3 * 0 + 1] = inf_val;
+        CHECK(!batch.update_scaling(s.data(), z_inf.data(), 1.0, ScalingStrategy::PrimalDual,
+                                    nullptr, false, 1));
+    }
+
+    // PsdTriangleCone::step_length returns 0.0 when NaN is present.
+    {
+        PsdTriangleCone cone(2);
+        std::vector<double> z = {1.0, 0.0, 1.0}, s = {1.0, 0.0, 1.0};
+        REQUIRE(cone.update_scaling(s, z, 1.0, ScalingStrategy::PrimalDual));
+        std::vector<double> dz = {nan_val, 0.0, 0.0}, ds = {0.0, 0.0, 0.0};
+        Settings settings;
+        double az = 1.0, as = 1.0;
+        cone.step_length(dz, ds, z, s, settings, 1.0, az, as);
+        CHECK(az == 0.0);
+        CHECK(as == 1.0);
+    }
+
+    // NonnegativeCone and SecondOrderCone warm_shift_to_interior sanitize +Inf / NaN.
+    {
+        NonnegativeCone nn(3);
+        std::vector<double> s = {-5.0, inf_val, nan_val};
+        nn.warm_shift_to_interior(s, 1.0, PrimalOrDualCone::PrimalCone);
+        for (double v : s) {
+            CHECK(std::isfinite(v));
+            CHECK(v > 0.0);
+        }
+
+        SecondOrderCone soc(3);
+        std::vector<double> s2 = {inf_val, 1e200, nan_val};
+        soc.warm_shift_to_interior(s2, 1.0, PrimalOrDualCone::PrimalCone);
+        for (double v : s2) {
+            CHECK(std::isfinite(v));
+        }
+        CHECK(s2[0] > std::hypot(s2[1], s2[2]));
+    }
+}

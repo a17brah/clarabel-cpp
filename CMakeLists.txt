@@ -6,9 +6,12 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 
-option(CLARABEL_BUILD_TESTS "Build the test suite" ON)
-option(CLARABEL_BUILD_BENCHMARKS "Build the benchmarks" ON)
-option(CLARABEL_BUILD_EXAMPLES "Build the examples" ON)
+include(GNUInstallDirs)
+include(CMakePackageConfigHelpers)
+
+option(CLARABEL_BUILD_TESTS "Build the test suite" ${PROJECT_IS_TOP_LEVEL})
+option(CLARABEL_BUILD_BENCHMARKS "Build the benchmarks" ${PROJECT_IS_TOP_LEVEL})
+option(CLARABEL_BUILD_EXAMPLES "Build the examples" ${PROJECT_IS_TOP_LEVEL})
 
 add_library(clarabel_internal_warnings INTERFACE)
 if(MSVC)
@@ -18,12 +21,6 @@ if(MSVC)
 else()
     target_compile_options(clarabel_internal_warnings INTERFACE
         -Wall -Wextra -Wpedantic -Werror
-    )
-endif()
-if(WIN32 AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-    # The newest MSVC STL headers expect Clang 22; relax the version guard.
-    target_compile_definitions(clarabel_internal_warnings INTERFACE
-        _ALLOW_COMPILER_AND_STL_VERSION_MISMATCH
     )
 endif()
 
@@ -48,6 +45,11 @@ add_library(clarabel STATIC
 )
 add_library(clarabel::clarabel ALIAS clarabel)
 
+set_target_properties(clarabel PROPERTIES
+    POSITION_INDEPENDENT_CODE ON
+    EXPORT_NAME clarabel
+)
+
 target_include_directories(clarabel
     PUBLIC
         $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
@@ -55,10 +57,44 @@ target_include_directories(clarabel
     PRIVATE
         ${PROJECT_SOURCE_DIR}/src
 )
+target_compile_definitions(clarabel
+    PUBLIC
+        $<$<AND:$<PLATFORM_ID:Windows>,$<CXX_COMPILER_ID:Clang>>:_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH>
+        $<$<PLATFORM_ID:Linux>:_GNU_SOURCE>
+    PRIVATE
+        CLARABEL_VERSION="${PROJECT_VERSION}"
+)
 target_link_libraries(clarabel PUBLIC Threads::Threads)
-target_link_libraries(clarabel PRIVATE clarabel_internal_warnings)
+target_link_libraries(clarabel PRIVATE $<BUILD_INTERFACE:clarabel_internal_warnings>)
 target_compile_features(clarabel PUBLIC cxx_std_23)
-include(GNUInstallDirs)
+
+install(TARGETS clarabel EXPORT clarabelTargets
+    ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+)
+install(DIRECTORY include/clarabel DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+install(EXPORT clarabelTargets
+    FILE clarabelTargets.cmake
+    NAMESPACE clarabel::
+    DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/clarabel
+)
+
+configure_package_config_file(
+    ${PROJECT_SOURCE_DIR}/cmake/clarabelConfig.cmake.in
+    ${CMAKE_CURRENT_BINARY_DIR}/clarabelConfig.cmake
+    INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/clarabel
+)
+write_basic_package_version_file(
+    ${CMAKE_CURRENT_BINARY_DIR}/clarabelConfigVersion.cmake
+    VERSION ${PROJECT_VERSION}
+    COMPATIBILITY SameMajorVersion
+)
+install(FILES
+    ${CMAKE_CURRENT_BINARY_DIR}/clarabelConfig.cmake
+    ${CMAKE_CURRENT_BINARY_DIR}/clarabelConfigVersion.cmake
+    DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/clarabel
+)
 
 if(CLARABEL_BUILD_TESTS)
     enable_testing()

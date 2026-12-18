@@ -238,3 +238,17 @@ TEST_CASE("lp without equilibration and iterative refinement") {
         }
     }
 }
+
+TEST_CASE("lp huge finite bound with presolve disabled matches upstream clarabel.rs") {
+    // Inherited Clarabel.rs 0.11.1 behavior: when presolve_enable=false and b exceeds the
+    // unbounded-ray threshold (1e21) while feasible, equilibration/unscaling hits DualInfeasible at
+    // iteration 1 unless presolve removes the huge bound. Tested here to document exact parity.
+    LPData d = basic_lp_data();
+    d.b[1] = 1e21;
+    Settings s = silent_settings();
+    s.presolve_enable = false;
+    auto solver = DefaultSolver::create(d.P, d.c, d.A, d.b, d.cones, s);
+    REQUIRE(solver.has_value());
+    solver->solve();
+    CHECK(solver->solution().status == SolverStatus::DualInfeasible);
+}

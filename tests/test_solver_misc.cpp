@@ -1,7 +1,9 @@
 #include <doctest.h>
 
 #include <cmath>
+#include <cstdint>
 #include <limits>
+#include <stdexcept>
 #include <vector>
 
 #include "test_helpers.hpp"
@@ -190,6 +192,234 @@ TEST_CASE("callback termination") {
     CHECK(calls >= 2);
     CHECK(solver->solution().status == SolverStatus::CallbackTerminated);
     CHECK(solver->solution().iterations == 1);
+}
+
+TEST_CASE("callback exceptions, self-reset, and reentrancy guards") {
+    CscMatrix P = CscMatrix::identity(2);
+    CscMatrix A = CscMatrix::identity(2);
+    A.negate();
+    std::vector<double> c = {1.0, 2.0};
+    std::vector<double> b = {0.0, 0.0};
+    std::vector<ConeSpec> cones = {ConeSpec::nonnegative(2)};
+    auto solver = DefaultSolver::create(P, c, A, b, cones, silent_settings());
+    REQUIRE(solver.has_value());
+
+    // 1) Throwing callback finalizes state and rethrows cleanly.
+    solver->set_termination_callback([](const Info& info) -> bool {
+        if (info.iterations >= 1) throw std::runtime_error("user stop");
+        return false;
+    });
+    CHECK_THROWS_AS(solver->solve(), std::runtime_error);
+    CHECK(solver->solution().status == SolverStatus::CallbackTerminated);
+
+    // 2) Self-resetting callback does not corrupt active call; reentrant mutations fail cleanly.
+    bool saw_solve_noop = false;
+    bool saw_upd_err = false;
+    bool saw_ws_err = false;
+    bool saw_set_err = false;
+    solver->set_termination_callback([&](const Info& info) -> bool {
+        const auto before_iter = info.iterations;
+        solver->solve();
+        saw_solve_noop = (solver->info().iterations == before_iter);
+        saw_upd_err = !solver->update_q(std::vector<double>{2.0, 2.0}).has_value();
+        saw_ws_err = !solver->set_warm_start(std::vector<double>{0.0, 0.0}).has_value();
+        saw_set_err = !solver->update_settings(silent_settings()).has_value();
+        solver->set_termination_callback(nullptr);
+        return false;
+    });
+    solver->solve();
+    CHECK(saw_solve_noop);
+    CHECK(saw_upd_err);
+    CHECK(saw_ws_err);
+    CHECK(saw_set_err);
+    CHECK(solver->solution().status == SolverStatus::Solved);
+}
+
+TEST_CASE("cone overflow validation and max_threads upper bound") {
+    CscMatrix P = CscMatrix::zeros(1, 1);
+    std::vector<double> c = {1.0};
+    CscMatrix A = CscMatrix::zeros(0, 1);
+    std::vector<double> b;
+
+    const std::size_t half_pow = std::size_t{1} << (sizeof(std::size_t) * 8 - 1);
+    std::vector<ConeSpec> wrap_cones = {ConeSpec::nonnegative(half_pow),
+                                        ConeSpec::nonnegative(half_pow)};
+    auto r1 = DefaultSolver::create(P, c, A, b, wrap_cones, silent_settings());
+    REQUIRE(!r1.has_value());
+    CHECK(r1.error().code == SolverErrorCode::BadInputData);
+
+    std::vector<ConeSpec> gp_wrap = {
+        ConeSpec::gen_power({0.5, 0.5}, std::numeric_limits<std::size_t>::max())};
+    auto r2 = DefaultSolver::create(P, c, A, b, gp_wrap, silent_settings());
+    REQUIRE(!r2.has_value());
+    CHECK(r2.error().code == SolverErrorCode::BadInputData);
+
+    std::vector<ConeSpec> psd_huge = {ConeSpec::psd(100000)};
+    auto r3 = DefaultSolver::create(P, c, A, b, psd_huge, silent_settings());
+    REQUIRE(!r3.has_value());
+    CHECK(r3.error().code == SolverErrorCode::BadInputData);
+
+    Settings bad_thr = silent_settings();
+    bad_thr.max_threads = std::numeric_limits<std::uint32_t>::max();
+    CHECK(!bad_thr.validate().has_value());
+    auto r4 = DefaultSolver::create(P, c, A, b, {}, bad_thr);
+    REQUIRE(!r4.has_value());
+    CHECK(r4.error().code == SolverErrorCode::SettingsError);
+}
+
+TEST_CASE("atomic updates, empty-span no-op on presolved solver, and moved-from safety") {
+    // Atomic update_data and partial-update rollback followed by solve().
+    CscMatrix P(2, 2, {0, 1, 2}, {0, 1}, {2.0, 4.0});
+    std::vector<double> c = {-4.0, -8.0};
+    CscMatrix A(2, 2, {0, 1, 2}, {0, 1}, {1.0, 1.0});
+    std::vector<double> b = {10.0, 10.0};
+    std::vector<ConeSpec> cones = {ConeSpec::nonnegative(2)};
+
+    auto solver = DefaultSolver::create(P, c, A, b, cones, silent_settings());
+    REQUIRE(solver.has_value());
+    solver->solve();
+    REQUIRE(solver->solution().status == SolverStatus::Solved);
+    const std::vector<double> orig_x = solver->solution().x;
+    const double orig_obj = solver->solution().obj_val;
+
+    // Fail update_data due to mismatched A size after valid new P and c -> state unchanged.
+    const std::vector<double> new_P = {8.0, 8.0};
+    const std::vector<double> new_c = {-1.0, -1.0};
+    const std::vector<double> bad_A = {1.0};  // wrong size
+    CHECK(!solver->update_data(new_P, new_c, bad_A, b).has_value());
+    solver->solve();
+    CHECK(dist(solver->solution().x, orig_x) <= 1e-12);
+    CHECK(solver->solution().obj_val == doctest::Approx(orig_obj).epsilon(1e-12));
+
+    // Partial updates with out-of-range index after valid index -> state & KKT unchanged.
+    CHECK(!solver->update_P(std::vector<std::size_t>{0, 99}, std::vector<double>{10.0, 1.0})
+               .has_value());
+    CHECK(!solver->update_A(std::vector<std::size_t>{0, 99}, std::vector<double>{5.0, 1.0})
+               .has_value());
+    CHECK(!solver->update_q(std::vector<std::size_t>{0, 99}, std::vector<double>{99.0, 1.0})
+               .has_value());
+    CHECK(!solver->update_b(std::vector<std::size_t>{0, 99}, std::vector<double>{-99.0, 1.0})
+               .has_value());
+    solver->solve();
+    CHECK(dist(solver->solution().x, orig_x) <= 1e-12);
+    CHECK(solver->solution().obj_val == doctest::Approx(orig_obj).epsilon(1e-12));
+
+    // Presolved solver with +Inf in b rejects non-empty updates but treats empty spans as no-op.
+    {
+        std::vector<double> b_inf = {10.0, std::numeric_limits<double>::infinity()};
+        auto presolved = DefaultSolver::create(P, c, A, b_inf, cones, silent_settings());
+        REQUIRE(presolved.has_value());
+        CHECK(!presolved->is_data_update_allowed());
+        CHECK(presolved->update_P(std::span<const double>{}).has_value());
+        CHECK(presolved->update_A(std::span<const double>{}).has_value());
+        CHECK(presolved->update_q(std::span<const double>{}).has_value());
+        CHECK(presolved->update_b(std::span<const double>{}).has_value());
+        CHECK(presolved->update_data({}, {}, {}, {}).has_value());
+        CHECK(!presolved->update_b(std::vector<double>{1.0, 2.0}).has_value());
+    }
+
+    // Moved-from solver guards.
+    DefaultSolver moved_to = std::move(*solver);
+    CHECK(moved_to.num_variables() == 2);
+    CHECK(solver->num_variables() == 0);
+    CHECK(solver->num_constraints() == 0);
+    CHECK(!solver->is_data_update_allowed());
+    solver->solve();
+    CHECK(solver->solution().status == SolverStatus::Unsolved);
+    CHECK(solver->info().status == SolverStatus::Unsolved);
+    CHECK(solver->settings().max_iter == 200);
+    CHECK(!solver->update_settings(silent_settings()).has_value());
+    CHECK(!solver->update_q(std::vector<double>{1.0, 1.0}).has_value());
+    CHECK(!solver->set_warm_start(std::vector<double>{0.0, 0.0}).has_value());
+    solver->clear_warm_start();
+}
+
+TEST_CASE("max_time, almost_solved, numerical_error, insufficient_progress, and extreme warm x") {
+    // 1) MaxTime termination on non-trivial problem with sub-nanosecond budget.
+    {
+        const std::size_t n = 40;
+        CscMatrix P = CscMatrix::identity(n);
+        std::vector<double> c(n, -1.0);
+        CscMatrix A = CscMatrix::identity(n);
+        std::vector<double> b(n, 1.0);
+        std::vector<ConeSpec> cones = {ConeSpec::nonnegative(n)};
+        Settings s = silent_settings();
+        s.time_limit = 1e-12;
+        s.max_iter = 1000;
+        auto solver = DefaultSolver::create(P, c, A, b, cones, s);
+        REQUIRE(solver.has_value());
+        solver->solve();
+        CHECK(solver->solution().status == SolverStatus::MaxTime);
+    }
+
+    // 2) AlmostSolved (tol_feas too strict while tol_gap_abs relaxed -> InsufficientProgress
+    // promoted
+    //    to AlmostSolved under default reduced tolerances) and raw InsufficientProgress.
+    {
+        CscMatrix P = CscMatrix::identity(3);
+        std::vector<double> c = {-1.3, -2.7, -0.9};
+        const std::vector<double> Arows = {
+            1.0, 1.0, 0.0, 0.0, 1.0, 1.0, -1.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, -1.0,
+        };
+        CscMatrix A = CscMatrix::from_rows(Arows, 5, 3);
+        std::vector<double> b = {1.5, 1.2, 0.0, 0.0, 0.0};
+        std::vector<ConeSpec> cones = {ConeSpec::nonnegative(5)};
+
+        Settings s_almost = silent_settings();
+        s_almost.tol_gap_abs = 1e-3;
+        s_almost.tol_gap_rel = 1e-3;
+        s_almost.tol_feas = 1e-18;
+        s_almost.tol_ktratio = 1e-18;
+        auto solver_almost = DefaultSolver::create(P, c, A, b, cones, s_almost);
+        REQUIRE(solver_almost.has_value());
+        solver_almost->solve();
+        CHECK(solver_almost->solution().status == SolverStatus::AlmostSolved);
+        CHECK(solver_almost->info().linsolver.amd_lnz > 0);
+
+        Settings s_insuff = s_almost;
+        s_insuff.reduced_tol_feas = 1e-18;
+        s_insuff.reduced_tol_ktratio = 1e-18;
+        auto solver_insuff = DefaultSolver::create(P, c, A, b, cones, s_insuff);
+        REQUIRE(solver_insuff.has_value());
+        solver_insuff->solve();
+        CHECK(solver_insuff->solution().status == SolverStatus::InsufficientProgress);
+        CHECK(std::isfinite(solver_insuff->info().res_primal_inf));
+        CHECK(std::isfinite(solver_insuff->info().res_dual_inf));
+    }
+
+    // 3) NumericalError on unregularized singular equality system with strictly positive gap.
+    {
+        CscMatrix P = CscMatrix::zeros(2, 2);
+        std::vector<double> c = {1.0, 1.0};
+        CscMatrix A = CscMatrix::zeros(2, 2);
+        std::vector<double> b = {0.0, 0.0};
+        std::vector<ConeSpec> cones = {ConeSpec::zero(2)};
+        Settings s = silent_settings();
+        s.static_regularization_enable = false;
+        s.dynamic_regularization_enable = false;
+        auto solver = DefaultSolver::create(P, c, A, b, cones, s);
+        REQUIRE(solver.has_value());
+        solver->solve();
+        CHECK(solver->solution().status == SolverStatus::NumericalError);
+    }
+
+    // 4) Extreme finite warm start (x = 1e308 causing +Inf derived slack) recovers safely.
+    {
+        CscMatrix P = CscMatrix::identity(2);
+        std::vector<double> c = {-1.0, -2.0};
+        CscMatrix A = CscMatrix::identity(2);
+        std::vector<double> b = {0.5, 0.5};
+        std::vector<ConeSpec> cones = {ConeSpec::nonnegative(2)};
+        Settings s = silent_settings();
+        s.warm_start_enable = true;
+        auto solver = DefaultSolver::create(P, c, A, b, cones, s);
+        REQUIRE(solver.has_value());
+        REQUIRE(solver->set_warm_start(std::vector<double>{1e308, -1e308}).has_value());
+        solver->solve();
+        CHECK(solver->solution().status == SolverStatus::Solved);
+        CHECK(std::isfinite(solver->solution().obj_val));
+        CHECK(dist(solver->solution().x, {0.5, 0.5}) <= 1e-8);
+    }
 }
 
 TEST_CASE("settings validation and dimension errors") {

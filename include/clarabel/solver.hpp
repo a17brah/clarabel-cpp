@@ -34,7 +34,9 @@ public:
     DefaultSolver& operator=(const DefaultSolver&) = delete;
     ~DefaultSolver();
 
-    // Run the interior point solver.
+    // Run the interior point solver. Reentrant calls from callbacks are ignored.
+    // Exceptions thrown by a user-supplied termination callback propagate to the
+    // caller while leaving the solver's solution/info in a consistent state.
     void solve();
 
     const Solution& solution() const;
@@ -45,7 +47,8 @@ public:
     std::expected<void, SolverError> update_settings(const Settings& settings);
 
     // Update problem data between solves. Values are the original (unscaled)
-    // problem data. Empty spans are a no-op.
+    // problem data; `P` expects the stored upper-triangular CSC nonzeros.
+    // Empty spans are always a no-op.
     std::expected<void, SolverError> update_P(std::span<const double> values);
     std::expected<void, SolverError> update_q(std::span<const double> values);
     std::expected<void, SolverError> update_A(std::span<const double> values);
@@ -56,7 +59,8 @@ public:
                                                  std::span<const double> b);
 
     // Partial updates: indices refer to entries of the internal CSC value
-    // arrays (for P and A) or vector entries (for q and b).
+    // arrays (upper-triangular `P` and `A`) or vector entries (`q` and `b`).
+    // Empty spans are a no-op; invalid indices/values leave solver state unchanged.
     std::expected<void, SolverError> update_P(std::span<const std::size_t> indices,
                                               std::span<const double> values);
     std::expected<void, SolverError> update_q(std::span<const std::size_t> indices,

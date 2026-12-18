@@ -5,6 +5,8 @@
 #include <span>
 #include <vector>
 
+#include "qdldl/amd.hpp"
+
 #include "clarabel/csc.hpp"
 
 namespace clarabel::qdldl {
@@ -64,6 +66,7 @@ public:
     std::size_t nnz_L() const { return Lx_.size(); }
     std::size_t positive_inertia() const { return positive_inertia_; }
     std::size_t regularize_count() const { return regularize_count_; }
+    const amd::Info& amd_info() const noexcept { return amd_info_; }
 
 private:
     friend struct QdldlKernels;
@@ -111,6 +114,7 @@ private:
     bool use_contig_A_ = false;
     std::size_t positive_inertia_ = 0;
     std::size_t regularize_count_ = 0;
+    amd::Info amd_info_;
 };
 
 }  // namespace clarabel::qdldl

@@ -73,7 +73,38 @@ TEST_CASE("socp feasible sparse cone") {
     auto solver = DefaultSolver::create(d.P, d.c, d.A, d.b, d.cones, silent_settings());
     REQUIRE(solver.has_value());
     solver->solve();
-    CHECK(solver->solution().status == SolverStatus::Solved);
+    const Solution& sol = solver->solution();
+    CHECK(sol.status == SolverStatus::Solved);
+    CHECK(std::abs(sol.obj_val - sol.obj_val_dual) <= 1e-8);
+    CHECK(sol.obj_val == doctest::Approx(-0.30321093).epsilon(1e-6));
+
+    // Verify full KKT optimality (primal feas, dual feas, complementarity, soc(6) membership).
+    std::vector<double> ax_s(d.b.size(), 0.0);
+    d.A.gemv(ax_s, sol.x, 1.0, 0.0);
+    double max_p_res = 0.0;
+    for (std::size_t i = 0; i < d.b.size(); ++i) {
+        max_p_res = std::max(max_p_res, std::abs(ax_s[i] + sol.s[i] - d.b[i]));
+    }
+    CHECK(max_p_res <= 1e-8);
+
+    std::vector<double> d_res = d.c;
+    d.P.to_triu().symv_upper(d_res, sol.x, 1.0, 1.0);
+    d.A.tgemv(d_res, sol.z, 1.0, 1.0);
+    double max_d_res = 0.0;
+    for (double v : d_res) max_d_res = std::max(max_d_res, std::abs(v));
+    CHECK(max_d_res <= 1e-8);
+
+    double s_tail_sq = 0.0;
+    double z_tail_sq = 0.0;
+    for (std::size_t i = 4; i < 9; ++i) {
+        s_tail_sq += sol.s[i] * sol.s[i];
+        z_tail_sq += sol.z[i] * sol.z[i];
+    }
+    CHECK(sol.s[3] + 1e-9 >= std::sqrt(s_tail_sq));
+    CHECK(sol.z[3] + 1e-9 >= std::sqrt(z_tail_sq));
+    double comp = 0.0;
+    for (std::size_t i = 0; i < d.b.size(); ++i) comp += sol.s[i] * sol.z[i];
+    CHECK(std::abs(comp) <= 1e-8);
 }
 
 TEST_CASE("socp infeasible") {
@@ -141,7 +172,8 @@ TEST_CASE("powcone") {
     REQUIRE(solver.has_value());
     solver->solve();
     CHECK(solver->solution().status == SolverStatus::Solved);
-    CHECK(std::abs(solver->info().cost_primal - (-1.8458)) <= 1e-3);
+    CHECK(std::abs(solver->info().cost_primal - (-1.84535509)) <= 1e-6);
+    CHECK(std::abs(solver->info().cost_primal - solver->info().cost_dual) <= 1e-7);
 }
 
 TEST_CASE("genpowcone") {
@@ -164,7 +196,8 @@ TEST_CASE("genpowcone") {
     REQUIRE(solver.has_value());
     solver->solve();
     CHECK(solver->solution().status == SolverStatus::Solved);
-    CHECK(std::abs(solver->info().cost_primal - (-1.8458)) <= 1e-3);
+    CHECK(std::abs(solver->info().cost_primal - (-1.84535509)) <= 1e-6);
+    CHECK(std::abs(solver->info().cost_primal - solver->info().cost_dual) <= 1e-7);
 }
 
 TEST_CASE("mixed conic feasible with scaling strategy switch") {
@@ -334,5 +367,89 @@ TEST_CASE("genpowcone alphas sum tolerance") {
         auto solver = DefaultSolver::create(P, c, A, b, cones, silent_settings());
         REQUIRE(!solver.has_value());
         CHECK(solver.error().code == SolverErrorCode::BadInputData);
+    }
+}
+
+TEST_CASE("data updates across SOC, Exp, Power, and PSD cones") {
+    // 1) SOC
+    {
+        ConicData d = basic_socp_data();
+        auto solver = DefaultSolver::create(d.P, d.c, d.A, d.b, d.cones, silent_settings());
+        REQUIRE(solver.has_value());
+        solver->solve();
+        REQUIRE(solver->solution().status == SolverStatus::Solved);
+        std::vector<double> c2 = {0.2, -1.5, 0.5};
+        std::vector<double> b2 = d.b;
+        b2[0] = 0.5;
+        REQUIRE(solver->update_data({}, c2, {}, b2).has_value());
+        solver->solve();
+        auto fresh = DefaultSolver::create(d.P, c2, d.A, b2, d.cones, silent_settings());
+        REQUIRE(fresh.has_value());
+        fresh->solve();
+        CHECK(solver->solution().status == SolverStatus::Solved);
+        CHECK(std::abs(solver->solution().obj_val - fresh->solution().obj_val) <= 1e-7);
+        CHECK(dist(solver->solution().x, fresh->solution().x) <= 1e-4);
+    }
+
+    // 2) Exponential cone
+    {
+        ConicData d = basic_expcone_data();
+        auto solver = DefaultSolver::create(d.P, d.c, d.A, d.b, d.cones, silent_settings());
+        REQUIRE(solver.has_value());
+        solver->solve();
+        REQUIRE(solver->solution().status == SolverStatus::Solved);
+        std::vector<double> b2 = d.b;
+        b2[4] = std::exp(3.0);
+        REQUIRE(solver->update_b(b2).has_value());
+        solver->solve();
+        CHECK(solver->solution().status == SolverStatus::Solved);
+        CHECK(dist(solver->solution().x, {3.0, 1.0, std::exp(3.0)}) <= 1e-5);
+    }
+
+    // 3) Power cone
+    {
+        CscMatrix P = CscMatrix::zeros(3, 3);
+        std::vector<double> c = {0.0, 0.0, -1.0};
+        CscMatrix A1 = CscMatrix::identity(3);
+        A1.negate();
+        CscMatrix A2(2, 3, {0, 1, 2, 2}, {0, 1}, {1.0, 1.0});
+        CscMatrix A = CscMatrix::vcat(A1, A2);
+        std::vector<double> b = {0.0, 0.0, 0.0, 1.0, 4.0};
+        std::vector<ConeSpec> cones = {ConeSpec::power(0.5), ConeSpec::zero(2)};
+        auto solver = DefaultSolver::create(P, c, A, b, cones, silent_settings());
+        REQUIRE(solver.has_value());
+        solver->solve();
+        REQUIRE(solver->solution().status == SolverStatus::Solved);
+        CHECK(solver->solution().obj_val == doctest::Approx(-2.0).epsilon(1e-7));
+
+        std::vector<double> b2 = {0.0, 0.0, 0.0, 1.0, 9.0};
+        REQUIRE(solver->update_b(b2).has_value());
+        solver->solve();
+        CHECK(solver->solution().status == SolverStatus::Solved);
+        CHECK(solver->solution().obj_val == doctest::Approx(-3.0).epsilon(1e-7));
+    }
+
+    // 4) PSD cone
+    {
+        CscMatrix P = CscMatrix::zeros(3, 3);
+        std::vector<double> c = {1.0, 0.0, 1.0};
+        CscMatrix A = CscMatrix::identity(3);
+        A.negate();
+        std::vector<double> b = {-1.0, -1.0, -1.0};
+        std::vector<ConeSpec> cones = {ConeSpec::psd(2)};
+        auto solver = DefaultSolver::create(P, c, A, b, cones, silent_settings());
+        REQUIRE(solver.has_value());
+        solver->solve();
+        REQUIRE(solver->solution().status == SolverStatus::Solved);
+
+        std::vector<double> b2 = {-2.0, 0.0, -3.0};
+        REQUIRE(solver->update_b(b2).has_value());
+        solver->solve();
+        auto fresh = DefaultSolver::create(P, c, A, b2, cones, silent_settings());
+        REQUIRE(fresh.has_value());
+        fresh->solve();
+        CHECK(solver->solution().status == SolverStatus::Solved);
+        CHECK(std::abs(solver->solution().obj_val - fresh->solution().obj_val) <= 1e-7);
+        CHECK(dist(solver->solution().x, fresh->solution().x) <= 1e-4);
     }
 }

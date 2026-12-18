@@ -565,6 +565,8 @@ bool DirectLDLKKTSolver::regularize_and_refactor(const Settings& settings, doubl
         if (static_reg_eps > max_diagonal_regularizer_) {
             max_diagonal_regularizer_ = static_reg_eps;
         }
+    } else {
+        diagonal_regularizer_ = 0.0;
     }
     const bool ok = ldl_.refactor(static_reg_eps);
     ++refactorizations_;
@@ -618,6 +620,10 @@ LinearSolverInfo DirectLDLKKTSolver::linear_solver_info() const {
     info.nnz_A = ldl_.nnz_A();
     info.positive_inertia = ldl_.positive_inertia();
     info.regularize_count = ldl_.regularize_count();
+    info.amd_lnz = ldl_.amd_info().lnz;
+    info.amd_n_dense = ldl_.amd_info().n_dense;
+    info.amd_n_cmp_a = ldl_.amd_info().n_cmp_a;
+    info.amd_flops_ldl = ldl_.amd_info().n_mult_subs_ldl;
     return info;
 }
 

@@ -602,3 +602,34 @@ TEST_CASE("pnorm2 and pnorm2_scaled blue scaling overflow and underflow") {
         CHECK(p_n2s == s_n2s);
     }
 }
+
+TEST_CASE("csc overflow, bad index bounds, and scaled norm nan parity") {
+    const std::size_t half_max = std::numeric_limits<std::size_t>::max() / 2 + 1;
+    std::vector<double> small = {1.0};
+    CHECK_THROWS_AS(CscMatrix::from_dense_colmajor(small, half_max, 2), std::invalid_argument);
+    CHECK_THROWS_AS(CscMatrix::from_rows(small, 2, half_max), std::invalid_argument);
+
+    CscMatrix A = CscMatrix::identity(2);
+    CscMatrix B = CscMatrix::identity(3);
+    CHECK_THROWS_AS(CscMatrix::vcat(A, B), std::invalid_argument);
+    CHECK_THROWS_AS(A.select_rows({true}), std::invalid_argument);
+    CHECK_THROWS_AS(A.index_to_coord(2), std::out_of_range);
+
+    const double nan_val = std::numeric_limits<double>::quiet_NaN();
+    for (std::size_t n : {std::size_t{1}, std::size_t{3}, std::size_t{4}, std::size_t{7},
+                          std::size_t{8}, std::size_t{15}, std::size_t{16}, std::size_t{17}}) {
+        for (std::size_t pos : {std::size_t{0}, n / 2, n - 1}) {
+            std::vector<double> x(n, 2.0), y(n, 1.0), d(n, 0.5);
+            x[pos] = nan_val;
+            CHECK(std::isnan(simd::norm_inf_scaled(x, d)));
+            CHECK(std::isnan(simd::norm_inf_diff(x, y)));
+
+            x[pos] = 2.0;
+            d[pos] = nan_val;
+            CHECK(std::isnan(simd::norm_inf_scaled(x, d)));
+
+            y[pos] = nan_val;
+            CHECK(std::isnan(simd::norm_inf_diff(x, y)));
+        }
+    }
+}

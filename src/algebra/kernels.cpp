@@ -143,6 +143,7 @@ double norm_inf_scaled_scalar(const double* CLARABEL_RESTRICT x, const double* C
     double acc = 0.0;
     for (std::size_t i = 0; i < n; ++i) {
         const double v = std::abs(x[i] * d[i]);
+        if (std::isnan(v)) return v;
         if (v > acc) acc = v;
     }
     return acc;
@@ -153,6 +154,7 @@ double norm_inf_diff_scalar(const double* CLARABEL_RESTRICT x, const double* CLA
     double acc = 0.0;
     for (std::size_t i = 0; i < n; ++i) {
         const double v = std::abs(x[i] - y[i]);
+        if (std::isnan(v)) return v;
         if (v > acc) acc = v;
     }
     return acc;
@@ -723,6 +725,8 @@ __attribute__((target("avx2,fma"))) double norm_inf_scaled_avx2(const double* CL
     const __m256d sign_mask = _mm256_set1_pd(-0.0);
     __m256d vmax0 = _mm256_setzero_pd();
     __m256d vmax1 = _mm256_setzero_pd();
+    __m256d vsum0 = _mm256_setzero_pd();
+    __m256d vsum1 = _mm256_setzero_pd();
     std::size_t i = 0;
     for (; i + 8 <= n; i += 8) {
         const __m256d a0 = _mm256_andnot_pd(
@@ -731,16 +735,23 @@ __attribute__((target("avx2,fma"))) double norm_inf_scaled_avx2(const double* CL
             sign_mask, _mm256_mul_pd(_mm256_loadu_pd(x + i + 4), _mm256_loadu_pd(d + i + 4)));
         vmax0 = _mm256_max_pd(vmax0, a0);
         vmax1 = _mm256_max_pd(vmax1, a1);
+        vsum0 = _mm256_add_pd(vsum0, a0);
+        vsum1 = _mm256_add_pd(vsum1, a1);
     }
     vmax0 = _mm256_max_pd(vmax0, vmax1);
+    vsum0 = _mm256_add_pd(vsum0, vsum1);
     for (; i + 4 <= n; i += 4) {
         const __m256d a = _mm256_andnot_pd(
             sign_mask, _mm256_mul_pd(_mm256_loadu_pd(x + i), _mm256_loadu_pd(d + i)));
         vmax0 = _mm256_max_pd(vmax0, a);
+        vsum0 = _mm256_add_pd(vsum0, a);
     }
+    const double sum_check = hsum256(vsum0);
+    if (std::isnan(sum_check)) return sum_check;
     double acc = hmax256(vmax0);
     for (; i < n; ++i) {
         const double av = std::abs(x[i] * d[i]);
+        if (std::isnan(av)) return av;
         if (av > acc) acc = av;
     }
     return acc;
@@ -752,6 +763,8 @@ __attribute__((target("avx2,fma"))) double norm_inf_diff_avx2(const double* CLAR
     const __m256d sign_mask = _mm256_set1_pd(-0.0);
     __m256d vmax0 = _mm256_setzero_pd();
     __m256d vmax1 = _mm256_setzero_pd();
+    __m256d vsum0 = _mm256_setzero_pd();
+    __m256d vsum1 = _mm256_setzero_pd();
     std::size_t i = 0;
     for (; i + 8 <= n; i += 8) {
         const __m256d a0 = _mm256_andnot_pd(
@@ -760,16 +773,23 @@ __attribute__((target("avx2,fma"))) double norm_inf_diff_avx2(const double* CLAR
             sign_mask, _mm256_sub_pd(_mm256_loadu_pd(x + i + 4), _mm256_loadu_pd(y + i + 4)));
         vmax0 = _mm256_max_pd(vmax0, a0);
         vmax1 = _mm256_max_pd(vmax1, a1);
+        vsum0 = _mm256_add_pd(vsum0, a0);
+        vsum1 = _mm256_add_pd(vsum1, a1);
     }
     vmax0 = _mm256_max_pd(vmax0, vmax1);
+    vsum0 = _mm256_add_pd(vsum0, vsum1);
     for (; i + 4 <= n; i += 4) {
         const __m256d a = _mm256_andnot_pd(
             sign_mask, _mm256_sub_pd(_mm256_loadu_pd(x + i), _mm256_loadu_pd(y + i)));
         vmax0 = _mm256_max_pd(vmax0, a);
+        vsum0 = _mm256_add_pd(vsum0, a);
     }
+    const double sum_check = hsum256(vsum0);
+    if (std::isnan(sum_check)) return sum_check;
     double acc = hmax256(vmax0);
     for (; i < n; ++i) {
         const double av = std::abs(x[i] - y[i]);
+        if (std::isnan(av)) return av;
         if (av > acc) acc = av;
     }
     return acc;

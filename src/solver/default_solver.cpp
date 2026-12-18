@@ -7,6 +7,10 @@
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <new>
+#include <stdexcept>
+#include <string>
+#include <system_error>
 #include <utility>
 
 #include "algebra/scalar.hpp"
@@ -78,6 +82,9 @@ std::expected<void, SolverError> Settings::validate() const {
     if (!(warm_start_shift_scale > 0.0) || !std::isfinite(warm_start_shift_scale)) {
         return fail("warm_start_shift_scale must be finite and positive");
     }
+    if (max_threads > 256) {
+        return fail("max_threads exceeds maximum supported threads (256)");
+    }
     return {};
 }
 
@@ -146,6 +153,15 @@ struct DefaultSolver::Impl {
     bool has_warm_x_ = false;
     bool has_warm_s_ = false;
     bool has_warm_z_ = false;
+    bool in_solve = false;
+
+    struct SolveGuard {
+        bool& flag;
+        explicit SolveGuard(bool& f) noexcept : flag(f) { flag = true; }
+        ~SolveGuard() { flag = false; }
+        SolveGuard(const SolveGuard&) = delete;
+        SolveGuard& operator=(const SolveGuard&) = delete;
+    };
 
     using Clock = std::chrono::steady_clock;
     static double seconds_since(Clock::time_point t0) {
@@ -154,14 +170,27 @@ struct DefaultSolver::Impl {
 
     void ensure_pool() {
         if (pool_initialized) return;
-        pool_initialized = true;
-        unsigned nthreads =
+        const unsigned nthreads =
             settings.max_threads != 0 ? settings.max_threads : ThreadPool::optimal_threads();
-        if (nthreads <= 1) return;
+        if (nthreads <= 1) {
+            pool_initialized = true;
+            return;
+        }
         const bool worth = cones.work_weight() >= 50000 || cones.numel() >= 32768;
-        if (!worth) return;
-        pool = std::make_unique<ThreadPool>(nthreads);
-        cones.set_thread_pool(pool.get());
+        if (!worth) {
+            pool_initialized = true;
+            return;
+        }
+        try {
+            auto created = std::make_unique<ThreadPool>(nthreads);
+            pool = std::move(created);
+            cones.set_thread_pool(pool.get());
+            pool_initialized = true;
+        } catch (const std::system_error&) {
+            pool_initialized = true;
+        } catch (const std::bad_alloc&) {
+            pool_initialized = true;
+        }
     }
 
     enum class CpKind : std::uint8_t { NoUpdate, Update, Fail };
@@ -190,7 +219,7 @@ struct DefaultSolver::Impl {
         }
         detail::info_reset_to_prev_iterate(info, variables, prev_vars);
         residuals.update(variables, data);
-        info.ktratio = variables.tau > 0.0 ? variables.kappa / variables.tau : kInf;
+        detail::info_update(info, data, variables, residuals, info.solve_time);
         if (!cones.is_symmetric() && scaling == ScalingStrategy::PrimalDual) {
             info.status = SolverStatus::Unsolved;
             return {.kind = CpKind::Update, .strategy = ScalingStrategy::Dual};
@@ -225,7 +254,49 @@ struct DefaultSolver::Impl {
         return false;
     }
 
+    void finalize_solve(double setup_seconds, Clock::time_point t_solve_start,
+                        std::size_t base_refactorizations, std::size_t base_refinements,
+                        std::size_t base_regularizations) {
+        (void)setup_seconds;
+        const auto t0 = Clock::now();
+        detail::info_post_process(info, residuals, settings);
+
+        solution.status = info.status;
+        const bool infeasible = is_infeasible(info.status);
+        const double nan = std::numeric_limits<double>::quiet_NaN();
+        solution.obj_val = infeasible ? nan : info.cost_primal;
+        solution.obj_val_dual = infeasible ? nan : info.cost_dual;
+        solution.iterations = info.iterations;
+        solution.r_prim = info.res_primal;
+        solution.r_dual = info.res_dual;
+
+        variables.unscale(data, infeasible);
+        capture_or_clear_warm_start(infeasible);
+        if (data.presolver.has_value()) {
+            data.presolver->reverse(solution.x, solution.z, solution.s, variables.x, variables.z,
+                                    variables.s);
+        } else {
+            solution.x = variables.x;
+            solution.z = variables.z;
+            solution.s = variables.s;
+        }
+        info.timings.post_process += seconds_since(t0);
+
+        const double solve_elapsed = seconds_since(t_solve_start);
+        info.timings.solve = solve_elapsed;
+        info.solve_time = info.timings.setup + solve_elapsed;
+        solution.solve_time = info.solve_time;
+
+        info.kkt_refactorizations = kktsystem->solver().refactorizations() - base_refactorizations;
+        info.refinement_iterations = kktsystem->solver().refinement_iterations() - base_refinements;
+        info.dynamic_regularizations =
+            kktsystem->solver().dynamic_regularizations() - base_regularizations;
+        info.linsolver = kktsystem->solver().linear_solver_info();
+    }
+
     void solve() {
+        if (in_solve) return;
+        const SolveGuard guard(in_solve);
         ensure_pool();
 
         const auto t_solve_start = Clock::now();
@@ -240,53 +311,27 @@ struct DefaultSolver::Impl {
         const std::size_t base_refinements = solver_impl.refinement_iterations();
         const std::size_t base_regularizations = solver_impl.dynamic_regularizations();
 
-        const bool try_warm = settings.warm_start_enable && has_warm_x_;
-        (void)run_ip_solve(try_warm, setup_seconds, t_solve_start);
-        if (try_warm && is_errored(info.status)) {
-            // If warm-start fails to progress or loses accuracy, fall back cleanly to cold start.
-            const double warm_start_time = info.timings.default_start + info.timings.ip_iterations;
-            (void)run_ip_solve(false, setup_seconds, t_solve_start);
-            info.timings.default_start += warm_start_time;
-        }
-
-        // Post-process.
-        {
-            const auto t0 = Clock::now();
-            detail::info_post_process(info, residuals, settings);
-
-            solution.status = info.status;
-            const bool infeasible = is_infeasible(info.status);
-            const double nan = std::numeric_limits<double>::quiet_NaN();
-            solution.obj_val = infeasible ? nan : info.cost_primal;
-            solution.obj_val_dual = infeasible ? nan : info.cost_dual;
-            solution.iterations = info.iterations;
-            solution.r_prim = info.res_primal;
-            solution.r_dual = info.res_dual;
-
-            variables.unscale(data, infeasible);
-            capture_or_clear_warm_start(infeasible);
-            if (data.presolver.has_value()) {
-                data.presolver->reverse(solution.x, solution.z, solution.s, variables.x,
-                                        variables.z, variables.s);
-            } else {
-                solution.x = variables.x;
-                solution.z = variables.z;
-                solution.s = variables.s;
+        try {
+            const bool try_warm = settings.warm_start_enable && has_warm_x_;
+            (void)run_ip_solve(try_warm, setup_seconds, t_solve_start);
+            if (try_warm &&
+                (is_errored(info.status) ||
+                 (info.status == SolverStatus::MaxIterations && settings.max_iter > 0))) {
+                // Fall back to a fresh cold start when warm-starting errors or stalls.
+                const double warm_start_time =
+                    info.timings.default_start + info.timings.ip_iterations;
+                (void)run_ip_solve(false, setup_seconds, t_solve_start);
+                info.timings.default_start += warm_start_time;
             }
-            info.timings.post_process += seconds_since(t0);
+        } catch (...) {
+            info.status = SolverStatus::CallbackTerminated;
+            finalize_solve(setup_seconds, t_solve_start, base_refactorizations, base_refinements,
+                           base_regularizations);
+            throw;
         }
 
-        const double solve_elapsed = seconds_since(t_solve_start);
-        info.timings.solve = solve_elapsed;
-        info.solve_time = info.timings.setup + solve_elapsed;
-        solution.solve_time = info.solve_time;
-
-        info.kkt_refactorizations = kktsystem->solver().refactorizations() - base_refactorizations;
-        info.refinement_iterations = kktsystem->solver().refinement_iterations() - base_refinements;
-        info.dynamic_regularizations =
-            kktsystem->solver().dynamic_regularizations() - base_regularizations;
-        info.linsolver = kktsystem->solver().linear_solver_info();
-
+        finalize_solve(setup_seconds, t_solve_start, base_refactorizations, base_refinements,
+                       base_regularizations);
         print_footer(std::cout, settings, info);
     }
 
@@ -311,6 +356,9 @@ struct DefaultSolver::Impl {
                 const bool init_ok = kktsystem->update(data, cones, settings) &&
                                      kktsystem->solve_initial_point(variables, data, settings);
                 if (!init_ok) {
+                    variables.unit_initialization(cones);
+                    residuals.update(variables, data);
+                    detail::info_update(info, data, variables, residuals, elapsed_total());
                     info.status = SolverStatus::NumericalError;
                     info.timings.default_start += seconds_since(t0);
                     return 0.0;
@@ -367,7 +415,8 @@ struct DefaultSolver::Impl {
 
             if (settings.verbose) print_status_line(std::cout, info);
 
-            if (callback && callback(static_cast<const Info&>(info))) {
+            auto cb = callback;
+            if (cb && cb(static_cast<const Info&>(info))) {
                 info.status = SolverStatus::CallbackTerminated;
                 break;
             }
@@ -500,8 +549,9 @@ struct DefaultSolver::Impl {
     }
 
     void capture_or_clear_warm_start(bool infeasible) {
-        if (!infeasible && !is_errored(info.status) && info.ktratio <= 1.0 &&
-            info.status != SolverStatus::Unsolved && simd::all_finite(variables.x) &&
+        const bool converged =
+            info.status == SolverStatus::Solved || info.status == SolverStatus::AlmostSolved;
+        if (!infeasible && converged && info.ktratio <= 1.0 && simd::all_finite(variables.x) &&
             simd::all_finite(variables.s) && simd::all_finite(variables.z)) {
             warm_x_.assign(variables.x.begin(), variables.x.end());
             warm_s_.assign(variables.s.begin(), variables.s.end());
@@ -517,6 +567,10 @@ struct DefaultSolver::Impl {
     std::expected<void, SolverError> set_warm_start(std::span<const double> x,
                                                     std::span<const double> s,
                                                     std::span<const double> z) {
+        if (in_solve) {
+            return std::unexpected(SolverError(SolverErrorCode::DataUpdateNotAllowed,
+                                               "warm start cannot be modified during solve()"));
+        }
         const std::size_t n_user = data.n;
         const std::size_t m_user = data.user_constraints();
         if (x.size() != n_user) {
@@ -567,6 +621,10 @@ struct DefaultSolver::Impl {
     // -----------------------------------------------------------------------
 
     std::expected<void, SolverError> check_data_update_allowed() const {
+        if (in_solve) {
+            return std::unexpected(SolverError(SolverErrorCode::DataUpdateNotAllowed,
+                                               "Data updates are not allowed during solve()"));
+        }
         if (data.is_presolved()) {
             return std::unexpected(
                 SolverError(SolverErrorCode::DataUpdateNotAllowed,
@@ -580,99 +638,160 @@ struct DefaultSolver::Impl {
         return {};
     }
 
-    std::expected<void, SolverError> update_P_values(std::span<const double> values) {
-        auto ok = check_data_update_allowed();
-        if (!ok) return ok;
+    std::expected<void, SolverError> validate_full_update(std::size_t expected_len,
+                                                          std::span<const double> values,
+                                                          const char* incompatible_msg,
+                                                          const char* nonfinite_msg) const {
         if (values.empty()) return {};
-        if (values.size() != data.P.nnz()) {
-            return std::unexpected(
-                SolverError(SolverErrorCode::BadInputData, "incompatible dimension for P update"));
+        if (auto ok = check_data_update_allowed(); !ok) return ok;
+        if (values.size() != expected_len) {
+            return std::unexpected(SolverError(SolverErrorCode::BadInputData, incompatible_msg));
         }
         if (!simd::all_finite(values)) {
-            return std::unexpected(
-                SolverError(SolverErrorCode::BadInputData, "P update contains non-finite values"));
+            return std::unexpected(SolverError(SolverErrorCode::BadInputData, nonfinite_msg));
         }
+        return {};
+    }
+
+    std::expected<void, SolverError> validate_partial_update(std::size_t expected_len,
+                                                             std::span<const std::size_t> indices,
+                                                             std::span<const double> values,
+                                                             const char* nonfinite_msg,
+                                                             const char* oob_msg) const {
+        if (indices.size() != values.size()) {
+            return std::unexpected(SolverError(SolverErrorCode::BadInputData,
+                                               "indices and values have incompatible dimensions"));
+        }
+        if (indices.empty()) return {};
+        if (auto ok = check_data_update_allowed(); !ok) return ok;
+        if (!simd::all_finite(values)) {
+            return std::unexpected(SolverError(SolverErrorCode::BadInputData, nonfinite_msg));
+        }
+        for (const std::size_t idx : indices) {
+            if (idx >= expected_len) {
+                return std::unexpected(SolverError(SolverErrorCode::BadInputData, oob_msg));
+            }
+        }
+        return {};
+    }
+
+    void apply_P_values(std::span<const double> values) {
+        if (values.empty()) return;
         std::copy(values.begin(), values.end(), data.P.nzval.begin());
         data.P.lrscale(data.equilibration.d, data.equilibration.d);
         data.P.scale(data.equilibration.c);
         kktsystem->update_P(data.P);
-        return {};
     }
 
-    std::expected<void, SolverError> update_A_values(std::span<const double> values) {
-        auto ok = check_data_update_allowed();
-        if (!ok) return ok;
-        if (values.empty()) return {};
-        if (values.size() != data.A.nnz()) {
-            return std::unexpected(
-                SolverError(SolverErrorCode::BadInputData, "incompatible dimension for A update"));
-        }
-        if (!simd::all_finite(values)) {
-            return std::unexpected(
-                SolverError(SolverErrorCode::BadInputData, "A update contains non-finite values"));
-        }
+    void apply_A_values(std::span<const double> values) {
+        if (values.empty()) return;
         std::copy(values.begin(), values.end(), data.A.nzval.begin());
         data.A.lrscale(data.equilibration.e, data.equilibration.d);
         kktsystem->update_A(data.A);
-        return {};
     }
 
-    std::expected<void, SolverError> update_q_values(std::span<const double> values) {
-        auto ok = check_data_update_allowed();
-        if (!ok) return ok;
-        if (values.empty()) return {};
-        if (values.size() != data.q.size()) {
-            return std::unexpected(
-                SolverError(SolverErrorCode::BadInputData, "incompatible dimension for q update"));
-        }
-        if (!simd::all_finite(values)) {
-            return std::unexpected(
-                SolverError(SolverErrorCode::BadInputData, "q update contains non-finite values"));
-        }
+    void apply_q_values(std::span<const double> values) {
+        if (values.empty()) return;
         std::copy(values.begin(), values.end(), data.q.begin());
         simd::hadamard(data.q, data.equilibration.d);
         simd::scale(data.q, data.equilibration.c);
         data.clear_normq();
+    }
+
+    void apply_b_values(std::span<const double> values) {
+        if (values.empty()) return;
+        std::copy(values.begin(), values.end(), data.b.begin());
+        simd::hadamard(data.b, data.equilibration.e);
+        data.clear_normb();
+    }
+
+    std::expected<void, SolverError> update_P_values(std::span<const double> values) {
+        if (auto ok =
+                validate_full_update(data.P.nnz(), values, "incompatible dimension for P update",
+                                     "P update contains non-finite values");
+            !ok) {
+            return ok;
+        }
+        apply_P_values(values);
+        return {};
+    }
+
+    std::expected<void, SolverError> update_A_values(std::span<const double> values) {
+        if (auto ok =
+                validate_full_update(data.A.nnz(), values, "incompatible dimension for A update",
+                                     "A update contains non-finite values");
+            !ok) {
+            return ok;
+        }
+        apply_A_values(values);
+        return {};
+    }
+
+    std::expected<void, SolverError> update_q_values(std::span<const double> values) {
+        if (auto ok =
+                validate_full_update(data.q.size(), values, "incompatible dimension for q update",
+                                     "q update contains non-finite values");
+            !ok) {
+            return ok;
+        }
+        apply_q_values(values);
         return {};
     }
 
     std::expected<void, SolverError> update_b_values(std::span<const double> values) {
-        auto ok = check_data_update_allowed();
-        if (!ok) return ok;
-        if (values.empty()) return {};
-        if (values.size() != data.b.size()) {
-            return std::unexpected(
-                SolverError(SolverErrorCode::BadInputData, "incompatible dimension for b update"));
+        if (auto ok =
+                validate_full_update(data.b.size(), values, "incompatible dimension for b update",
+                                     "b update contains non-finite values");
+            !ok) {
+            return ok;
         }
-        if (!simd::all_finite(values)) {
-            return std::unexpected(
-                SolverError(SolverErrorCode::BadInputData, "b update contains non-finite values"));
+        apply_b_values(values);
+        return {};
+    }
+
+    std::expected<void, SolverError> update_data_values(std::span<const double> P,
+                                                        std::span<const double> q,
+                                                        std::span<const double> A,
+                                                        std::span<const double> b) {
+        if (auto ok = validate_full_update(data.P.nnz(), P, "incompatible dimension for P update",
+                                           "P update contains non-finite values");
+            !ok) {
+            return ok;
         }
-        std::copy(values.begin(), values.end(), data.b.begin());
-        simd::hadamard(data.b, data.equilibration.e);
-        data.clear_normb();
+        if (auto ok = validate_full_update(data.q.size(), q, "incompatible dimension for q update",
+                                           "q update contains non-finite values");
+            !ok) {
+            return ok;
+        }
+        if (auto ok = validate_full_update(data.A.nnz(), A, "incompatible dimension for A update",
+                                           "A update contains non-finite values");
+            !ok) {
+            return ok;
+        }
+        if (auto ok = validate_full_update(data.b.size(), b, "incompatible dimension for b update",
+                                           "b update contains non-finite values");
+            !ok) {
+            return ok;
+        }
+        apply_P_values(P);
+        apply_q_values(q);
+        apply_A_values(A);
+        apply_b_values(b);
         return {};
     }
 
     std::expected<void, SolverError> update_P_partial(std::span<const std::size_t> indices,
                                                       std::span<const double> values) {
-        auto ok = check_data_update_allowed();
-        if (!ok) return ok;
-        if (indices.size() != values.size()) {
-            return std::unexpected(SolverError(SolverErrorCode::BadInputData,
-                                               "indices and values have incompatible dimensions"));
+        if (auto ok = validate_partial_update(data.P.nnz(), indices, values,
+                                              "P update contains non-finite values",
+                                              "P update index out of range");
+            !ok) {
+            return ok;
         }
-        if (!simd::all_finite(values)) {
-            return std::unexpected(
-                SolverError(SolverErrorCode::BadInputData, "P update contains non-finite values"));
-        }
+        if (indices.empty()) return {};
         const auto& eq = data.equilibration;
         for (std::size_t i = 0; i < indices.size(); ++i) {
             const std::size_t idx = indices[i];
-            if (idx >= data.P.nnz()) {
-                return std::unexpected(
-                    SolverError(SolverErrorCode::BadInputData, "P update index out of range"));
-            }
             const auto [row, col] = data.P.index_to_coord(idx);
             data.P.nzval[idx] = eq.d[row] * eq.d[col] * eq.c * values[i];
         }
@@ -682,23 +801,16 @@ struct DefaultSolver::Impl {
 
     std::expected<void, SolverError> update_A_partial(std::span<const std::size_t> indices,
                                                       std::span<const double> values) {
-        auto ok = check_data_update_allowed();
-        if (!ok) return ok;
-        if (indices.size() != values.size()) {
-            return std::unexpected(SolverError(SolverErrorCode::BadInputData,
-                                               "indices and values have incompatible dimensions"));
+        if (auto ok = validate_partial_update(data.A.nnz(), indices, values,
+                                              "A update contains non-finite values",
+                                              "A update index out of range");
+            !ok) {
+            return ok;
         }
-        if (!simd::all_finite(values)) {
-            return std::unexpected(
-                SolverError(SolverErrorCode::BadInputData, "A update contains non-finite values"));
-        }
+        if (indices.empty()) return {};
         const auto& eq = data.equilibration;
         for (std::size_t i = 0; i < indices.size(); ++i) {
             const std::size_t idx = indices[i];
-            if (idx >= data.A.nnz()) {
-                return std::unexpected(
-                    SolverError(SolverErrorCode::BadInputData, "A update index out of range"));
-            }
             const auto [row, col] = data.A.index_to_coord(idx);
             data.A.nzval[idx] = eq.e[row] * eq.d[col] * values[i];
         }
@@ -708,22 +820,15 @@ struct DefaultSolver::Impl {
 
     std::expected<void, SolverError> update_q_partial(std::span<const std::size_t> indices,
                                                       std::span<const double> values) {
-        auto ok = check_data_update_allowed();
-        if (!ok) return ok;
-        if (indices.size() != values.size()) {
-            return std::unexpected(SolverError(SolverErrorCode::BadInputData,
-                                               "indices and values have incompatible dimensions"));
+        if (auto ok = validate_partial_update(data.q.size(), indices, values,
+                                              "q update contains non-finite values",
+                                              "q update index out of range");
+            !ok) {
+            return ok;
         }
-        if (!simd::all_finite(values)) {
-            return std::unexpected(
-                SolverError(SolverErrorCode::BadInputData, "q update contains non-finite values"));
-        }
+        if (indices.empty()) return {};
         for (std::size_t i = 0; i < indices.size(); ++i) {
             const std::size_t idx = indices[i];
-            if (idx >= data.q.size()) {
-                return std::unexpected(
-                    SolverError(SolverErrorCode::BadInputData, "q update index out of range"));
-            }
             data.q[idx] = values[i] * data.equilibration.d[idx] * data.equilibration.c;
         }
         data.clear_normq();
@@ -732,22 +837,15 @@ struct DefaultSolver::Impl {
 
     std::expected<void, SolverError> update_b_partial(std::span<const std::size_t> indices,
                                                       std::span<const double> values) {
-        auto ok = check_data_update_allowed();
-        if (!ok) return ok;
-        if (indices.size() != values.size()) {
-            return std::unexpected(SolverError(SolverErrorCode::BadInputData,
-                                               "indices and values have incompatible dimensions"));
+        if (auto ok = validate_partial_update(data.b.size(), indices, values,
+                                              "b update contains non-finite values",
+                                              "b update index out of range");
+            !ok) {
+            return ok;
         }
-        if (!simd::all_finite(values)) {
-            return std::unexpected(
-                SolverError(SolverErrorCode::BadInputData, "b update contains non-finite values"));
-        }
+        if (indices.empty()) return {};
         for (std::size_t i = 0; i < indices.size(); ++i) {
             const std::size_t idx = indices[i];
-            if (idx >= data.b.size()) {
-                return std::unexpected(
-                    SolverError(SolverErrorCode::BadInputData, "b update index out of range"));
-            }
             data.b[idx] = values[i] * data.equilibration.e[idx];
         }
         data.clear_normb();
@@ -766,17 +864,10 @@ std::expected<void, SolverError> check_dimensions(const CscMatrix& P, std::span<
                                                   std::span<const ConeSpec> cones) {
     const std::size_t m = b.size();
     const std::size_t n = q.size();
-    std::size_t p = 0;
-    for (const ConeSpec& c : cones) p += c.numel();
 
     if (m != A.nrows) {
         return std::unexpected(
             SolverError(SolverErrorCode::BadInputData, "A and b incompatible dimensions"));
-    }
-    if (p != m) {
-        return std::unexpected(
-            SolverError(SolverErrorCode::BadInputData,
-                        "Constraint dimensions inconsistent with size of cones"));
     }
     if (n != A.ncols) {
         return std::unexpected(
@@ -822,7 +913,22 @@ std::expected<void, SolverError> check_dimensions(const CscMatrix& P, std::span<
                                                    "GenPowerCone alphas must sum to 1"));
             }
         }
-        const std::size_t cnum = c.numel();
+        const std::optional<std::size_t> cnum_opt = c.checked_numel();
+        if (!cnum_opt.has_value()) {
+            return std::unexpected(
+                SolverError(SolverErrorCode::BadInputData, "Cone dimension overflow"));
+        }
+        const std::size_t cnum = *cnum_opt;
+        if (c.type == ConeType::PsdTriangle &&
+            !ConeSpec::checked_triangular_number(cnum).has_value()) {
+            return std::unexpected(SolverError(SolverErrorCode::BadInputData,
+                                               "PSD cone dimension exceeds memory limits"));
+        }
+        if (cnum > m - offset) {
+            return std::unexpected(
+                SolverError(SolverErrorCode::BadInputData,
+                            "Constraint dimensions inconsistent with size of cones"));
+        }
         for (std::size_t k = 0; k < cnum; ++k) {
             const double bv = b[offset + k];
             const bool allow_pos_inf = (c.type == ConeType::Nonnegative);
@@ -833,6 +939,11 @@ std::expected<void, SolverError> check_dimensions(const CscMatrix& P, std::span<
             }
         }
         offset += cnum;
+    }
+    if (offset != m) {
+        return std::unexpected(
+            SolverError(SolverErrorCode::BadInputData,
+                        "Constraint dimensions inconsistent with size of cones"));
     }
     return {};
 }
@@ -847,56 +958,64 @@ std::expected<DefaultSolver, SolverError> DefaultSolver::create(
     auto dims = check_dimensions(P, q, A, b, cones);
     if (!dims) return std::unexpected(dims.error());
 
-    const auto t_setup0 = std::chrono::steady_clock::now();
-    auto impl = std::make_unique<Impl>();
-    impl->settings = settings;
+    try {
+        const auto t_setup0 = std::chrono::steady_clock::now();
+        auto impl = std::make_unique<Impl>();
+        impl->settings = settings;
 
-    auto data_exp = ProblemData::create(P, q, A, b, cones, settings, &impl->info.timings);
-    if (!data_exp) return std::unexpected(data_exp.error());
-    impl->data = std::move(*data_exp);
+        auto data_exp = ProblemData::create(P, q, A, b, cones, settings, &impl->info.timings);
+        if (!data_exp) return std::unexpected(data_exp.error());
+        impl->data = std::move(*data_exp);
 
-    impl->cones = CompositeCone(impl->data.cones);
-    if (impl->cones.numel() != impl->data.m) {
-        return std::unexpected(
-            SolverError(SolverErrorCode::BadInputData,
-                        "Constraint dimensions inconsistent with size of cones"));
-    }
-
-    const std::size_t n = impl->data.n;
-    const std::size_t m = impl->data.m;
-    impl->variables = Variables(n, m);
-    impl->step_lhs = Variables(n, m);
-    impl->step_rhs = Variables(n, m);
-    impl->prev_vars = Variables(n, m);
-    impl->residuals = Residuals(n, m);
-
-    {
-        const auto t0 = std::chrono::steady_clock::now();
-        impl->data.equilibrate(impl->cones, settings);
-        impl->info.timings.equilibration += Impl::seconds_since(t0);
-    }
-    {
-        const auto t0 = std::chrono::steady_clock::now();
-        impl->kktsystem = std::make_unique<KKTSystem>(impl->data, impl->cones, settings);
-        if (!impl->kktsystem->solver().is_initialized()) {
+        impl->cones = CompositeCone(impl->data.cones);
+        if (impl->cones.numel() != impl->data.m) {
             return std::unexpected(
-                SolverError(SolverErrorCode::BadInputData, "KKT symbolic initialization failed"));
+                SolverError(SolverErrorCode::BadInputData,
+                            "Constraint dimensions inconsistent with size of cones"));
         }
-        impl->info.timings.kkt_init += Impl::seconds_since(t0);
+
+        const std::size_t n = impl->data.n;
+        const std::size_t m = impl->data.m;
+        impl->variables = Variables(n, m);
+        impl->step_lhs = Variables(n, m);
+        impl->step_rhs = Variables(n, m);
+        impl->prev_vars = Variables(n, m);
+        impl->residuals = Residuals(n, m);
+
+        {
+            const auto t0 = std::chrono::steady_clock::now();
+            impl->data.equilibrate(impl->cones, settings);
+            impl->info.timings.equilibration += Impl::seconds_since(t0);
+        }
+        {
+            const auto t0 = std::chrono::steady_clock::now();
+            impl->kktsystem = std::make_unique<KKTSystem>(impl->data, impl->cones, settings);
+            if (!impl->kktsystem->solver().is_initialized()) {
+                return std::unexpected(SolverError(SolverErrorCode::BadInputData,
+                                                   "KKT symbolic initialization failed"));
+            }
+            impl->info.timings.kkt_init += Impl::seconds_since(t0);
+        }
+        impl->info.linsolver = impl->kktsystem->solver().linear_solver_info();
+
+        const std::size_t m_user = impl->data.user_constraints();
+        impl->solution = Solution{};
+        impl->solution.x.assign(n, 0.0);
+        impl->solution.z.assign(m_user, 0.0);
+        impl->solution.s.assign(m_user, 0.0);
+        impl->solution.status = SolverStatus::Unsolved;
+        impl->solution.obj_val = std::numeric_limits<double>::quiet_NaN();
+        impl->solution.obj_val_dual = std::numeric_limits<double>::quiet_NaN();
+
+        impl->info.timings.setup = Impl::seconds_since(t_setup0);
+        return DefaultSolver(std::move(impl));
+    } catch (const std::bad_alloc&) {
+        return std::unexpected(SolverError(SolverErrorCode::BadInputData,
+                                           "Memory allocation failed while creating solver"));
+    } catch (const std::length_error&) {
+        return std::unexpected(
+            SolverError(SolverErrorCode::BadInputData, "Problem size exceeds container limits"));
     }
-    impl->info.linsolver = impl->kktsystem->solver().linear_solver_info();
-
-    const std::size_t m_user = impl->data.user_constraints();
-    impl->solution = Solution{};
-    impl->solution.x.assign(n, 0.0);
-    impl->solution.z.assign(m_user, 0.0);
-    impl->solution.s.assign(m_user, 0.0);
-    impl->solution.status = SolverStatus::Unsolved;
-    impl->solution.obj_val = std::numeric_limits<double>::quiet_NaN();
-    impl->solution.obj_val_dual = std::numeric_limits<double>::quiet_NaN();
-
-    impl->info.timings.setup = Impl::seconds_since(t_setup0);
-    return DefaultSolver(std::move(impl));
 }
 
 DefaultSolver::DefaultSolver(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
@@ -905,20 +1024,32 @@ DefaultSolver& DefaultSolver::operator=(DefaultSolver&&) noexcept = default;
 DefaultSolver::~DefaultSolver() = default;
 
 void DefaultSolver::solve() {
+    if (!impl_) return;
     impl_->solve();
 }
 
 const Solution& DefaultSolver::solution() const {
-    return impl_->solution;
+    static const Solution kEmpty{};
+    return impl_ ? impl_->solution : kEmpty;
 }
 const Info& DefaultSolver::info() const {
-    return impl_->info;
+    static const Info kEmpty{};
+    return impl_ ? impl_->info : kEmpty;
 }
 const Settings& DefaultSolver::settings() const {
-    return impl_->settings;
+    static const Settings kEmpty{};
+    return impl_ ? impl_->settings : kEmpty;
 }
 
 std::expected<void, SolverError> DefaultSolver::update_settings(const Settings& settings) {
+    if (!impl_) {
+        return std::unexpected(
+            SolverError(SolverErrorCode::BadInputData, "solver has been moved from"));
+    }
+    if (impl_->in_solve) {
+        return std::unexpected(SolverError(SolverErrorCode::DataUpdateNotAllowed,
+                                           "settings cannot be modified during solve()"));
+    }
     auto valid = settings.validate_as_update(impl_->settings);
     if (!valid) return valid;
     impl_->settings = settings;
@@ -927,15 +1058,31 @@ std::expected<void, SolverError> DefaultSolver::update_settings(const Settings& 
 }
 
 std::expected<void, SolverError> DefaultSolver::update_P(std::span<const double> values) {
+    if (!impl_) {
+        return std::unexpected(
+            SolverError(SolverErrorCode::BadInputData, "solver has been moved from"));
+    }
     return impl_->update_P_values(values);
 }
 std::expected<void, SolverError> DefaultSolver::update_q(std::span<const double> values) {
+    if (!impl_) {
+        return std::unexpected(
+            SolverError(SolverErrorCode::BadInputData, "solver has been moved from"));
+    }
     return impl_->update_q_values(values);
 }
 std::expected<void, SolverError> DefaultSolver::update_A(std::span<const double> values) {
+    if (!impl_) {
+        return std::unexpected(
+            SolverError(SolverErrorCode::BadInputData, "solver has been moved from"));
+    }
     return impl_->update_A_values(values);
 }
 std::expected<void, SolverError> DefaultSolver::update_b(std::span<const double> values) {
+    if (!impl_) {
+        return std::unexpected(
+            SolverError(SolverErrorCode::BadInputData, "solver has been moved from"));
+    }
     return impl_->update_b_values(values);
 }
 
@@ -943,57 +1090,79 @@ std::expected<void, SolverError> DefaultSolver::update_data(std::span<const doub
                                                             std::span<const double> q,
                                                             std::span<const double> A,
                                                             std::span<const double> b) {
-    if (auto r = update_P(P); !r) return r;
-    if (auto r = update_q(q); !r) return r;
-    if (auto r = update_A(A); !r) return r;
-    if (auto r = update_b(b); !r) return r;
-    return {};
+    if (!impl_) {
+        return std::unexpected(
+            SolverError(SolverErrorCode::BadInputData, "solver has been moved from"));
+    }
+    return impl_->update_data_values(P, q, A, b);
 }
 
 std::expected<void, SolverError> DefaultSolver::update_P(std::span<const std::size_t> indices,
                                                          std::span<const double> values) {
+    if (!impl_) {
+        return std::unexpected(
+            SolverError(SolverErrorCode::BadInputData, "solver has been moved from"));
+    }
     return impl_->update_P_partial(indices, values);
 }
 std::expected<void, SolverError> DefaultSolver::update_q(std::span<const std::size_t> indices,
                                                          std::span<const double> values) {
+    if (!impl_) {
+        return std::unexpected(
+            SolverError(SolverErrorCode::BadInputData, "solver has been moved from"));
+    }
     return impl_->update_q_partial(indices, values);
 }
 std::expected<void, SolverError> DefaultSolver::update_A(std::span<const std::size_t> indices,
                                                          std::span<const double> values) {
+    if (!impl_) {
+        return std::unexpected(
+            SolverError(SolverErrorCode::BadInputData, "solver has been moved from"));
+    }
     return impl_->update_A_partial(indices, values);
 }
 std::expected<void, SolverError> DefaultSolver::update_b(std::span<const std::size_t> indices,
                                                          std::span<const double> values) {
+    if (!impl_) {
+        return std::unexpected(
+            SolverError(SolverErrorCode::BadInputData, "solver has been moved from"));
+    }
     return impl_->update_b_partial(indices, values);
 }
 
 bool DefaultSolver::is_data_update_allowed() const {
-    return impl_->check_data_update_allowed().has_value();
+    return impl_ && impl_->check_data_update_allowed().has_value();
 }
 
 void DefaultSolver::set_termination_callback(std::function<bool(const Info&)> callback) {
+    if (!impl_) return;
     impl_->callback = std::move(callback);
 }
 
 std::expected<void, SolverError> DefaultSolver::set_warm_start(std::span<const double> x,
                                                                std::span<const double> s,
                                                                std::span<const double> z) {
+    if (!impl_) {
+        return std::unexpected(
+            SolverError(SolverErrorCode::BadInputData, "solver has been moved from"));
+    }
     return impl_->set_warm_start(x, s, z);
 }
 
 void DefaultSolver::clear_warm_start() {
+    if (!impl_ || impl_->in_solve) return;
     impl_->clear_warm_start();
 }
 
 bool DefaultSolver::has_warm_start() const {
-    return impl_->has_warm_x_;
+    return impl_ && impl_->has_warm_x_;
 }
 
 std::size_t DefaultSolver::num_variables() const {
-    return impl_->data.n;
+    return impl_ ? impl_->data.n : 0;
 }
 std::size_t DefaultSolver::num_constraints() const {
-    return impl_->data.user_constraints();
+    return impl_ ? impl_->data.user_constraints() : 0;
 }
 
 }  // namespace clarabel

@@ -199,10 +199,14 @@ void info_save_scalars(Info& info, double mu, double alpha, double sigma, std::u
 // Printing
 // ---------------------------------------------------------------------------
 
+#ifndef CLARABEL_VERSION
+#define CLARABEL_VERSION "0.1.0"
+#endif
+
 void print_banner(std::ostream& os, const Settings& settings) {
     if (!settings.verbose) return;
     os << "-------------------------------------------------------------\n";
-    os << "           ClarabelCpp v0.1.0  -  Clever Acronym\n";
+    os << "           ClarabelCpp v" << CLARABEL_VERSION << "  -  Clever Acronym\n";
     os << "                   C++23 port of Clarabel\n";
     os << "-------------------------------------------------------------\n";
 }

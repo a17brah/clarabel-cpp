@@ -101,6 +101,9 @@ std::pair<double, double> PsdTriangleCone::margins(std::span<double> z, PrimalOr
     double alpha = std::numeric_limits<double>::max();
     double beta = 0.0;
     for (double e : ws_->eigwork_) {
+        if (!std::isfinite(e)) {
+            return {e, std::numeric_limits<double>::quiet_NaN()};
+        }
         alpha = std::min(alpha, e);
         beta += std::max(e, 0.0);
     }
@@ -173,6 +176,9 @@ bool PsdTriangleCone::update_scaling(std::span<const double> s, std::span<const 
         }
     }
     skron(w.Hs_packed_, w.workmat1_, n_);
+    for (double h : w.Hs_packed_) {
+        if (!std::isfinite(h)) return false;
+    }
     return true;
 }
 
@@ -240,7 +246,10 @@ double PsdTriangleCone::step_length_psd_component(std::span<const double> d, dou
     dense::lrscale(w.workmat1_, w.lambda_isqrt_, w.lambda_isqrt_);
     dense::symmetric_eigenvalues_inplace(w.workmat1_, w.eigwork_);
     double gamma = std::numeric_limits<double>::max();
-    for (double e : w.eigwork_) gamma = std::min(gamma, e);
+    for (double e : w.eigwork_) {
+        if (!std::isfinite(e)) return 0.0;
+        gamma = std::min(gamma, e);
+    }
     if (gamma < 0.0) return std::min(-1.0 / gamma, alpha_max);
     return alpha_max;
 }

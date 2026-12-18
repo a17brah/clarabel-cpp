@@ -28,7 +28,7 @@ struct OrderResult {
 
 // Approximate minimum degree ordering, ported from SuiteSparse AMD via the
 // Rust `amd` crate (Copyright (c) 1996-2015 Timothy A. Davis, Patrick R.
-// Amestoy and Iain S. Duff; Rust port (c) 2011-2021 Richard Lincoln).
+// Amestoy and Iain S. Duff; Rust port (c) 2011-2022 Richard W. Lincoln).
 OrderResult order(std::size_t n, const std::vector<std::size_t>& colptr,
                   const std::vector<std::size_t>& rowval, double dense_alpha = 10.0,
                   bool aggressive = true);

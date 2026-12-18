@@ -6,6 +6,8 @@
 #include <vector>
 
 #include "clarabel/csc.hpp"
+#include "core/cones.hpp"
+#include "kkt/direct_ldl.hpp"
 #include "qdldl/amd.hpp"
 #include "qdldl/qdldl.hpp"
 
@@ -440,4 +442,43 @@ TEST_CASE("qdldl n=64 banded and arrowhead sparse matrix contiguous kernels") {
 
     ldl.symv_residual_permuted(e.data(), b.data(), x.data());
     for (double ei : e) CHECK(std::abs(ei) < 1e-11);
+}
+
+TEST_CASE("qdldl init rejects mismatched dsigns size") {
+    CscMatrix A = CscMatrix::identity(3);
+    qdldl::QdldlFactorization ldl;
+    qdldl::Settings opts;
+    opts.has_dsigns = true;
+    opts.dsigns = {1, -1};  // length 2 != 3
+    CHECK(!ldl.init(A, opts));
+}
+
+TEST_CASE("direct ldl linear solver info populates amd stats and resets static regularizer") {
+    const std::size_t n = 4;
+    const std::size_t m = 4;
+    CscMatrix P = CscMatrix::identity(n);
+    CscMatrix A = CscMatrix::identity(m);
+    A.negate();
+    CompositeCone cones(std::vector<ConeSpec>{ConeSpec::nonnegative(m)});
+    Settings s;
+    s.verbose = false;
+    s.static_regularization_enable = true;
+    s.static_regularization_constant = 1e-7;
+    DirectLDLKKTSolver kkt(P, A, cones, m, n, s);
+    REQUIRE(kkt.is_initialized());
+    const LinearSolverInfo info = kkt.linear_solver_info();
+    CHECK(info.name == "qdldl");
+    CHECK(info.nnz_A > 0);
+    CHECK(info.nnz_L > 0);
+    CHECK(info.amd_lnz > 0);
+    CHECK(info.amd_flops_ldl > 0);
+
+    // Enabling static reg updates diagonal_regularizer(), disabling resets it to 0.0.
+    cones.set_identity_scaling();
+    REQUIRE(kkt.update(cones, s));
+    CHECK(kkt.diagonal_regularizer() > 0.0);
+
+    s.static_regularization_enable = false;
+    REQUIRE(kkt.update(cones, s));
+    CHECK(kkt.diagonal_regularizer() == 0.0);
 }
