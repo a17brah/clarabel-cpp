@@ -64,6 +64,10 @@ target_compile_definitions(clarabel
         $<$<PLATFORM_ID:Linux>:_GNU_SOURCE>
         CLARABEL_VERSION="${PROJECT_VERSION}"
 )
+if(NOT MSVC)
+    # Match Clang/Rust/IEEE-754 rounding on ill-conditioned conic scaling (GCC defaults to fast).
+    target_compile_options(clarabel PRIVATE -ffp-contract=off)
+endif()
 target_link_libraries(clarabel PUBLIC Threads::Threads)
 target_link_libraries(clarabel PRIVATE $<BUILD_INTERFACE:clarabel_internal_warnings>)
 target_compile_features(clarabel PUBLIC cxx_std_23)

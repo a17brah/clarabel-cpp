@@ -64,46 +64,6 @@ jobs:
       - name: Test
         run: ctest --test-dir build --output-on-failure
 
-      - if: failure() && matrix.name == 'GCC 14 Release'
-        name: Trace expcone feasible on GCC 14 Release
-        run: |
-          cat > /tmp/exp_dbg.cpp << 'EOF'
-          #include <clarabel/clarabel.hpp>
-          #include <cmath>
-          #include <cstdio>
-          #include <vector>
-          int main() {
-              using namespace clarabel;
-              CscMatrix P = CscMatrix::zeros(3, 3);
-              std::vector<double> c = {-1.0, 0.0, 0.0};
-              CscMatrix A1 = CscMatrix::identity(3);
-              A1.negate();
-              CscMatrix A2(2, 3, {0, 0, 1, 2}, {0, 1}, {1.0, 1.0});
-              CscMatrix A = CscMatrix::vcat(A1, A2);
-              std::vector<double> b = {0.0, 0.0, 0.0, 1.0, std::exp(5.0)};
-              std::vector<ConeSpec> cones = {ConeSpec::exponential(), ConeSpec::zero(2)};
-              Settings s; s.verbose = true;
-              auto solver = DefaultSolver::create(P, c, A, b, cones, s);
-              solver->solve();
-              std::printf("default: status=%s gap_r=%.6e refines=%zu\n",
-                          status_name(solver->solution().status), solver->info().gap_rel,
-                          solver->info().refinement_iterations);
-              Settings s2; s2.verbose = true; s2.min_switch_step_length = 0.0;
-              auto solver2 = DefaultSolver::create(P, c, A, b, cones, s2);
-              solver2->solve();
-              std::printf("no_switch: status=%s gap_r=%.6e refines=%zu\n",
-                          status_name(solver2->solution().status), solver2->info().gap_rel,
-                          solver2->info().refinement_iterations);
-              return 0;
-          }
-          EOF
-          g++-14 -std=c++23 -O3 -DNDEBUG -Iinclude /tmp/exp_dbg.cpp build/libclarabel.a -lpthread -o /tmp/exp_dbg
-          /tmp/exp_dbg
-          echo "=== Test -ffp-contract=off ==="
-          cmake -B /tmp/build_nofma -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=g++-14 -DCMAKE_CXX_FLAGS="-ffp-contract=off" -DCLARABEL_BUILD_TESTS=ON -DCLARABEL_BUILD_BENCHMARKS=OFF -DCLARABEL_BUILD_EXAMPLES=OFF
-          cmake --build /tmp/build_nofma --parallel
-          ctest --test-dir /tmp/build_nofma --output-on-failure || true
-
       - name: Run example
         run: ./build/clarabel_example
 
