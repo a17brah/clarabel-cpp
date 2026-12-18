@@ -17,19 +17,33 @@ jobs:
           - name: GCC 14 Release
             cc: gcc-14
             cxx: g++-14
+            pkg: g++-14
+            cxxflags: ""
             build_type: Release
           - name: GCC 14 Debug
             cc: gcc-14
             cxx: g++-14
+            pkg: g++-14
+            cxxflags: ""
             build_type: Debug
-          - name: Clang 18 Release
-            cc: clang-18
-            cxx: clang++-18
+          - name: Clang 19 Release
+            cc: clang-19
+            cxx: clang++-19
+            pkg: clang-19
+            cxxflags: ""
             build_type: Release
-          - name: Clang 18 Debug
+          - name: Clang 19 Debug
+            cc: clang-19
+            cxx: clang++-19
+            pkg: clang-19
+            cxxflags: ""
+            build_type: Debug
+          - name: Clang 18 Release (libc++)
             cc: clang-18
             cxx: clang++-18
-            build_type: Debug
+            pkg: clang-18 libc++-18-dev libc++abi-18-dev
+            cxxflags: "-stdlib=libc++"
+            build_type: Release
 
     steps:
       - uses: actions/checkout@v4
@@ -37,7 +51,7 @@ jobs:
       - name: Install toolchain
         run: |
           sudo apt-get update
-          sudo apt-get install -y ninja-build ${{ matrix.cxx }}
+          sudo apt-get install -y ninja-build ${{ matrix.pkg }}
 
       - name: Configure
         run: |
@@ -45,6 +59,7 @@ jobs:
             -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} \
             -DCMAKE_C_COMPILER=${{ matrix.cc }} \
             -DCMAKE_CXX_COMPILER=${{ matrix.cxx }} \
+            -DCMAKE_CXX_FLAGS="${{ matrix.cxxflags }}" \
             -DCLARABEL_BUILD_TESTS=ON \
             -DCLARABEL_BUILD_BENCHMARKS=ON \
             -DCLARABEL_BUILD_EXAMPLES=ON
@@ -67,19 +82,19 @@ jobs:
       - name: Install LLVM tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y ninja-build clang-18 clang-format-18 clang-tidy-18
+          sudo apt-get install -y ninja-build clang-19 clang-format-19 clang-tidy-19
 
       - name: Check formatting
         run: |
           find include src tests bench examples -type f \( -name '*.hpp' -o -name '*.cpp' -o -name '*.inl' \) \
-            -exec clang-format-18 --dry-run --Werror {} +
+            -exec clang-format-19 --dry-run --Werror {} +
 
       - name: Configure for clang-tidy
         run: |
           cmake -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_C_COMPILER=clang-18 \
-            -DCMAKE_CXX_COMPILER=clang++-18 \
+            -DCMAKE_C_COMPILER=clang-19 \
+            -DCMAKE_CXX_COMPILER=clang++-19 \
             -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
             -DCLARABEL_BUILD_TESTS=ON \
             -DCLARABEL_BUILD_BENCHMARKS=ON \
@@ -87,7 +102,7 @@ jobs:
 
       - name: Run clang-tidy
         run: |
-          clang-tidy-18 -p build \
+          clang-tidy-19 -p build \
             --warnings-as-errors='*' \
             --header-filter='(include/clarabel|src/(algebra|core|kkt|qdldl|solver))/' \
             src/algebra/csc.cpp \
@@ -108,7 +123,7 @@ jobs:
 
   macos:
     name: macOS (AppleClang ${{ matrix.build_type }})
-    runs-on: macos-15
+    runs-on: macos-latest
     strategy:
       fail-fast: false
       matrix:

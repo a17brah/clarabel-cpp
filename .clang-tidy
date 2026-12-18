@@ -30,5 +30,5 @@ Checks: >
   readability-redundant-member-init,
   readability-simplify-boolean-expr
 WarningsAsErrors: ''
-HeaderFilterRegex: '^(include|src)/clarabel/.*|^src/.*\.(hpp|h|inl)$'
+HeaderFilterRegex: '(include[/\\]clarabel|src[/\\](algebra|core|kkt|qdldl|solver))[/\\]'
 ...

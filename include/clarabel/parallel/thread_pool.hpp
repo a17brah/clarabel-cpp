@@ -132,7 +132,7 @@ inline CoreTopology detect_core_topology() {
         unsigned freq = 0;
         if (f) f >> freq;
         if (freq == 0) return topo;
-        cpu_freq.push_back({cpu, freq});
+        cpu_freq.emplace_back(cpu, freq);
         if (freq > max_freq) max_freq = freq;
         if (freq < min_freq) min_freq = freq;
     }

@@ -77,8 +77,8 @@ third_party/             doctest and nanobench single headers
 
 ## Build
 
-Requires CMake >= 3.28, Ninja, and a C++23 compiler (clang >= 18, GCC >= 14,
-or MSVC 2022+).
+Requires CMake >= 3.28, Ninja, and a C++23 compiler (clang >= 19 or clang >= 18
+with `-stdlib=libc++`, GCC >= 14, or MSVC 2022+).
 
 ```powershell
 cmake --preset clang-release
