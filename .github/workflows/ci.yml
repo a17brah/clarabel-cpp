@@ -64,6 +64,37 @@ jobs:
       - name: Test
         run: ctest --test-dir build --output-on-failure
 
+      - if: failure() && matrix.name == 'GCC 14 Release'
+        name: Trace expcone feasible on GCC 14 Release
+        run: |
+          cat > /tmp/exp_dbg.cpp << 'EOF'
+          #include <clarabel/clarabel.hpp>
+          #include <cmath>
+          #include <cstdio>
+          #include <vector>
+          int main() {
+              using namespace clarabel;
+              CscMatrix P = CscMatrix::zeros(3, 3);
+              std::vector<double> c = {-1.0, 0.0, 0.0};
+              CscMatrix A1 = CscMatrix::identity(3);
+              A1.negate();
+              CscMatrix A2(2, 3, {0, 0, 1, 2}, {0, 1}, {1.0, 1.0});
+              CscMatrix A = CscMatrix::vcat(A1, A2);
+              std::vector<double> b = {0.0, 0.0, 0.0, 1.0, std::exp(5.0)};
+              std::vector<ConeSpec> cones = {ConeSpec::exponential(), ConeSpec::zero(2)};
+              Settings s; s.verbose = true;
+              auto solver = DefaultSolver::create(P, c, A, b, cones, s);
+              solver->solve();
+              std::printf("final status=%s gap_abs=%.6e gap_rel=%.6e res_p=%.6e res_d=%.6e\n",
+                          status_name(solver->solution().status), solver->info().gap_abs,
+                          solver->info().gap_rel, solver->info().res_primal,
+                          solver->info().res_dual);
+              return 0;
+          }
+          EOF
+          g++-14 -std=c++23 -O3 -DNDEBUG -Iinclude /tmp/exp_dbg.cpp build/libclarabel.a -lpthread -o /tmp/exp_dbg
+          /tmp/exp_dbg
+
       - name: Run example
         run: ./build/clarabel_example
 

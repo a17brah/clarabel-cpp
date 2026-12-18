@@ -59,11 +59,6 @@ TEST_CASE("socp feasible") {
     REQUIRE(solver.has_value());
     solver->solve();
     const Solution& sol = solver->solution();
-    INFO("status=", static_cast<int>(sol.status), " iter=", solver->info().iterations,
-         " res_p=", solver->info().res_primal, " res_d=", solver->info().res_dual,
-         " gap_a=", solver->info().gap_abs, " gap_r=", solver->info().gap_rel,
-         " kt=", solver->info().ktratio, " mu=", solver->info().mu,
-         " step=", solver->info().step_length);
     CHECK(sol.status == SolverStatus::Solved);
     const std::vector<double> refsol = {-0.5, 0.435603, -0.245459};
     CHECK(dist(sol.x, refsol) <= 1e-4);
@@ -79,11 +74,6 @@ TEST_CASE("socp feasible sparse cone") {
     REQUIRE(solver.has_value());
     solver->solve();
     const Solution& sol = solver->solution();
-    INFO("status=", static_cast<int>(sol.status), " iter=", solver->info().iterations,
-         " res_p=", solver->info().res_primal, " res_d=", solver->info().res_dual,
-         " gap_a=", solver->info().gap_abs, " gap_r=", solver->info().gap_rel,
-         " kt=", solver->info().ktratio, " mu=", solver->info().mu,
-         " step=", solver->info().step_length);
     CHECK(sol.status == SolverStatus::Solved);
     CHECK(std::abs(sol.obj_val - sol.obj_val_dual) <= 1e-8);
     CHECK(sol.obj_val == doctest::Approx(-0.30321093).epsilon(1e-6));
