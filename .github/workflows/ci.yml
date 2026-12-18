@@ -80,7 +80,7 @@ jobs:
           target_link_libraries(consumer PRIVATE clarabel::clarabel)
           EOF
           cp "${{ github.workspace }}/examples/example_conic.cpp" main.cpp
-          cmake -B build -G Ninja -DCMAKE_PREFIX_PATH=/tmp/clarabel_inst -DCMAKE_CXX_COMPILER=${{ matrix.cxx }}
+          cmake -B build -G Ninja -DCMAKE_PREFIX_PATH=/tmp/clarabel_inst -DCMAKE_CXX_COMPILER=${{ matrix.cxx }} -DCMAKE_CXX_SCAN_FOR_MODULES=OFF
           cmake --build build --parallel
           ./build/consumer
 
