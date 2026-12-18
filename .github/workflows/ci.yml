@@ -1,0 +1,175 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  linux-gcc-clang:
+    name: Linux (${{ matrix.name }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: GCC 14 Release
+            cc: gcc-14
+            cxx: g++-14
+            build_type: Release
+          - name: GCC 14 Debug
+            cc: gcc-14
+            cxx: g++-14
+            build_type: Debug
+          - name: Clang 18 Release
+            cc: clang-18
+            cxx: clang++-18
+            build_type: Release
+          - name: Clang 18 Debug
+            cc: clang-18
+            cxx: clang++-18
+            build_type: Debug
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build ${{ matrix.cxx }}
+
+      - name: Configure
+        run: |
+          cmake -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} \
+            -DCMAKE_C_COMPILER=${{ matrix.cc }} \
+            -DCMAKE_CXX_COMPILER=${{ matrix.cxx }} \
+            -DCLARABEL_BUILD_TESTS=ON \
+            -DCLARABEL_BUILD_BENCHMARKS=ON \
+            -DCLARABEL_BUILD_EXAMPLES=ON
+
+      - name: Build
+        run: cmake --build build --parallel
+
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Run example
+        run: ./build/clarabel_example
+
+  linux-lint:
+    name: Lint (clang-format & clang-tidy)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install LLVM tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build clang-18 clang-format-18 clang-tidy-18
+
+      - name: Check formatting
+        run: |
+          find include src tests bench examples -type f \( -name '*.hpp' -o -name '*.cpp' -o -name '*.inl' \) \
+            -exec clang-format-18 --dry-run --Werror {} +
+
+      - name: Configure for clang-tidy
+        run: |
+          cmake -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=clang-18 \
+            -DCMAKE_CXX_COMPILER=clang++-18 \
+            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
+            -DCLARABEL_BUILD_TESTS=ON \
+            -DCLARABEL_BUILD_BENCHMARKS=ON \
+            -DCLARABEL_BUILD_EXAMPLES=ON
+
+      - name: Run clang-tidy
+        run: |
+          clang-tidy-18 -p build \
+            --warnings-as-errors='*' \
+            --header-filter='(include/clarabel|src/(algebra|core|kkt|qdldl|solver))/' \
+            src/algebra/csc.cpp \
+            src/algebra/dense.cpp \
+            src/algebra/kernels.cpp \
+            src/qdldl/amd.cpp \
+            src/qdldl/qdldl.cpp \
+            src/kkt/direct_ldl.cpp \
+            src/core/cones_unity.cpp \
+            src/solver/default_solver.cpp \
+            src/solver/equilibration.cpp \
+            src/solver/info.cpp \
+            src/solver/kkt_system.cpp \
+            src/solver/presolve.cpp \
+            src/solver/problem_data.cpp \
+            src/solver/residuals.cpp \
+            src/solver/variables.cpp
+
+  macos:
+    name: macOS (AppleClang ${{ matrix.build_type }})
+    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        build_type: [Release, Debug]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Ninja
+        run: brew install ninja
+
+      - name: Configure
+        run: |
+          cmake -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+            -DCLARABEL_BUILD_TESTS=ON \
+            -DCLARABEL_BUILD_BENCHMARKS=ON \
+            -DCLARABEL_BUILD_EXAMPLES=ON
+
+      - name: Build
+        run: cmake --build build --parallel
+
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Run example
+        run: ./build/clarabel_example
+
+  windows:
+    name: Windows (${{ matrix.name }})
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: MSVC Release
+            preset: msvc-release
+            devcmd: true
+          - name: MSVC Debug
+            preset: msvc-debug
+            devcmd: true
+          - name: Clang Release
+            preset: clang-release
+            devcmd: false
+          - name: Clang Debug
+            preset: clang-debug
+            devcmd: false
+    steps:
+      - uses: actions/checkout@v4
+
+      - if: matrix.devcmd
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Configure
+        run: cmake --preset ${{ matrix.preset }}
+
+      - name: Build
+        run: cmake --build --preset ${{ matrix.preset }} --parallel
+
+      - name: Test
+        run: ctest --preset ${{ matrix.preset }} --output-on-failure
+
+      - name: Run example
+        run: .\build\${{ matrix.preset }}\clarabel_example.exe
