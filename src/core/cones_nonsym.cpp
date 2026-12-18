@@ -1200,17 +1200,16 @@ void ExpConeBatch::step_length(const double* dz, const double* ds, const double*
                                double& alpha_s) const {
     const double step = settings.linesearch_backtrack_step;
     const double alpha_min = settings.min_terminate_step_length;
+    const double alpha_init = std::min(alpha_max, 1.0 - std::sqrt(kEps));
     if (parallel) {
         pool->parallel_for_dynamic(n_, grain, [&](std::size_t b, std::size_t e) {
-            g_exp_kernels.step_length(b, e, dz, ds, z, s, step, alpha_min, alpha_max, scratch_a);
+            g_exp_kernels.step_length(b, e, dz, ds, z, s, step, alpha_min, alpha_init, scratch_a);
         });
     } else {
-        g_exp_kernels.step_length(0, n_, dz, ds, z, s, step, alpha_min, alpha_max, scratch_a);
+        g_exp_kernels.step_length(0, n_, dz, ds, z, s, step, alpha_min, alpha_init, scratch_a);
     }
-    double alpha = alpha_max;
+    double alpha = alpha_init;
     for (std::size_t i = 0; i < n_; ++i) alpha = std::min(alpha, scratch_a[i]);
-    const double ceil = 1.0 - std::sqrt(kEps);
-    alpha = std::min(alpha, ceil);
     alpha_z = alpha;
     alpha_s = alpha;
 }

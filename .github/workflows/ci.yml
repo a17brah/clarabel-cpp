@@ -85,15 +85,24 @@ jobs:
               Settings s; s.verbose = true;
               auto solver = DefaultSolver::create(P, c, A, b, cones, s);
               solver->solve();
-              std::printf("final status=%s gap_abs=%.6e gap_rel=%.6e res_p=%.6e res_d=%.6e\n",
-                          status_name(solver->solution().status), solver->info().gap_abs,
-                          solver->info().gap_rel, solver->info().res_primal,
-                          solver->info().res_dual);
+              std::printf("default: status=%s gap_r=%.6e refines=%zu\n",
+                          status_name(solver->solution().status), solver->info().gap_rel,
+                          solver->info().refinement_iterations);
+              Settings s2; s2.verbose = true; s2.min_switch_step_length = 0.0;
+              auto solver2 = DefaultSolver::create(P, c, A, b, cones, s2);
+              solver2->solve();
+              std::printf("no_switch: status=%s gap_r=%.6e refines=%zu\n",
+                          status_name(solver2->solution().status), solver2->info().gap_rel,
+                          solver2->info().refinement_iterations);
               return 0;
           }
           EOF
           g++-14 -std=c++23 -O3 -DNDEBUG -Iinclude /tmp/exp_dbg.cpp build/libclarabel.a -lpthread -o /tmp/exp_dbg
           /tmp/exp_dbg
+          echo "=== Test -ffp-contract=off ==="
+          cmake -B /tmp/build_nofma -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=g++-14 -DCMAKE_CXX_FLAGS="-ffp-contract=off" -DCLARABEL_BUILD_TESTS=ON -DCLARABEL_BUILD_BENCHMARKS=OFF -DCLARABEL_BUILD_EXAMPLES=OFF
+          cmake --build /tmp/build_nofma --parallel
+          ctest --test-dir /tmp/build_nofma --output-on-failure || true
 
       - name: Run example
         run: ./build/clarabel_example

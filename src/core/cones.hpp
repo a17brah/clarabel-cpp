@@ -576,6 +576,7 @@ private:
     std::size_t mul_weight_ = 0;
     std::size_t step_weight_ = 0;
     bool is_symmetric_ = true;
+    bool has_symmetric_ = false;
     bool allows_pd_scaling_ = true;
     int uniform_idx_ = -1;
     std::unique_ptr<ExpConeBatch> exp_batch_;

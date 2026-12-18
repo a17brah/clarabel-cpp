@@ -72,7 +72,7 @@ src/core/                cone implementations and composite cone
 src/kkt/                 KKT assembly, direct LDL KKT solver
 src/solver/              equilibration, presolve, problem data, KKT system,
                          variables, residuals, info/printing, default solver
-tests/                   doctest suite (111 test cases, 95,333 assertions)
+tests/                   doctest suite (112 test cases, 111,333 assertions)
 bench/                   nanobench benchmarks
 examples/                conic example
 third_party/             doctest and nanobench single headers

@@ -760,6 +760,7 @@ CompositeCone::CompositeCone(std::span<const ConeSpec> specs) {
                 numel_ += nv;
                 degree_ += c.degree();
                 is_symmetric_ = is_symmetric_ && c.is_symmetric();
+                has_symmetric_ = has_symmetric_ || c.is_symmetric();
                 allows_pd_scaling_ = allows_pd_scaling_ && c.allows_primal_dual_scaling();
                 using CT = std::decay_t<std::decay_t<decltype(c)>>;
                 std::size_t weight = 0;
@@ -1098,9 +1099,7 @@ void CompositeCone::step_length(std::span<const double> dz, std::span<const doub
                                 const Settings& settings, double alpha_max, double& alpha_z,
                                 double& alpha_s) {
     if (exp_batch_) {
-        const double ceil = 1.0 - std::sqrt(kEps);
-        const double alpha_init = std::min(alpha_max, ceil);
-        exp_batch_->step_length(dz.data(), ds.data(), z.data(), s.data(), settings, alpha_init,
+        exp_batch_->step_length(dz.data(), ds.data(), z.data(), s.data(), settings, alpha_max,
                                 scratch_a_.data(), pool_, use_pool_step(), block_grain(), alpha_z,
                                 alpha_s);
         return;
@@ -1111,22 +1110,24 @@ void CompositeCone::step_length(std::span<const double> dz, std::span<const doub
     // Mirror Clarabel.rs ordering: symmetric cones first, apply asymmetric safety
     // ceiling, then pass the reduced step length to nonsymmetric cones.
     if (use_pool_step()) {
-        dispatch_blocks(pool_, true, cones_.size(), block_grain(), uniform_idx_, cones_,
-                        [&](std::size_t i, auto& c) {
-                            if (!c.is_symmetric()) {
-                                scratch_a_[i] = alpha_max;
-                                return;
-                            }
-                            const auto& r = ranges_[i];
-                            const std::size_t len = r.stop - r.start;
-                            double az = alpha_max;
-                            double as = alpha_max;
-                            c.step_length(dz.subspan(r.start, len), ds.subspan(r.start, len),
-                                          z.subspan(r.start, len), s.subspan(r.start, len),
-                                          settings, alpha_max, az, as);
-                            scratch_a_[i] = std::min(az, as);
-                        });
-        for (std::size_t i = 0; i < cones_.size(); ++i) alpha = std::min(alpha, scratch_a_[i]);
+        if (has_symmetric_) {
+            dispatch_blocks(pool_, true, cones_.size(), block_grain(), uniform_idx_, cones_,
+                            [&](std::size_t i, auto& c) {
+                                if (!c.is_symmetric()) {
+                                    scratch_a_[i] = alpha_max;
+                                    return;
+                                }
+                                const auto& r = ranges_[i];
+                                const std::size_t len = r.stop - r.start;
+                                double az = alpha_max;
+                                double as = alpha_max;
+                                c.step_length(dz.subspan(r.start, len), ds.subspan(r.start, len),
+                                              z.subspan(r.start, len), s.subspan(r.start, len),
+                                              settings, alpha_max, az, as);
+                                scratch_a_[i] = std::min(az, as);
+                            });
+            for (std::size_t i = 0; i < cones_.size(); ++i) alpha = std::min(alpha, scratch_a_[i]);
+        }
         if (!is_symmetric_) {
             alpha = std::min(alpha, 1.0 - std::sqrt(kEps));
             const double alpha_asym = alpha;

@@ -314,3 +314,23 @@ TEST_CASE("parallel 16 x psd triangle cone(8) parity") {
         CHECK(sol1->solution().x[k] == doctest::Approx(static_cast<double>(k + 1)).epsilon(1e-5));
     }
 }
+
+TEST_CASE("thread pool alternating partial and full chunk dispatches") {
+    ThreadPool pool(4);
+    std::vector<int> counts(16, 0);
+    for (int iter = 0; iter < 500; ++iter) {
+        // 2 chunks (< pool.size()) followed immediately by 16 chunks (> pool.size()).
+        std::fill(counts.begin(), counts.end(), 0);
+        pool.parallel_for(2, 1, [&](std::size_t b, std::size_t e) {
+            for (std::size_t i = b; i < e; ++i) counts[i] += 1;
+        });
+        for (std::size_t i = 0; i < 2; ++i) CHECK(counts[i] == 1);
+        for (std::size_t i = 2; i < counts.size(); ++i) CHECK(counts[i] == 0);
+
+        std::fill(counts.begin(), counts.end(), 0);
+        pool.parallel_for(counts.size(), 1, [&](std::size_t b, std::size_t e) {
+            for (std::size_t i = b; i < e; ++i) counts[i] += 1;
+        });
+        for (int c : counts) CHECK(c == 1);
+    }
+}

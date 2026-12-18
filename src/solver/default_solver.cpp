@@ -311,23 +311,14 @@ struct DefaultSolver::Impl {
         const std::size_t base_refinements = solver_impl.refinement_iterations();
         const std::size_t base_regularizations = solver_impl.dynamic_regularizations();
 
-        try {
-            const bool try_warm = settings.warm_start_enable && has_warm_x_;
-            (void)run_ip_solve(try_warm, setup_seconds, t_solve_start);
-            if (try_warm &&
-                (is_errored(info.status) ||
-                 (info.status == SolverStatus::MaxIterations && settings.max_iter > 0))) {
-                // Fall back to a fresh cold start when warm-starting errors or stalls.
-                const double warm_start_time =
-                    info.timings.default_start + info.timings.ip_iterations;
-                (void)run_ip_solve(false, setup_seconds, t_solve_start);
-                info.timings.default_start += warm_start_time;
-            }
-        } catch (...) {
-            info.status = SolverStatus::CallbackTerminated;
-            finalize_solve(setup_seconds, t_solve_start, base_refactorizations, base_refinements,
-                           base_regularizations);
-            throw;
+        const bool try_warm = settings.warm_start_enable && has_warm_x_;
+        (void)run_ip_solve(try_warm, setup_seconds, t_solve_start);
+        if (try_warm && (is_errored(info.status) ||
+                         (info.status == SolverStatus::MaxIterations && settings.max_iter > 0))) {
+            // Fall back to a fresh cold start when warm-starting errors or stalls.
+            const double warm_start_time = info.timings.default_start + info.timings.ip_iterations;
+            (void)run_ip_solve(false, setup_seconds, t_solve_start);
+            info.timings.default_start += warm_start_time;
         }
 
         finalize_solve(setup_seconds, t_solve_start, base_refactorizations, base_refinements,
@@ -337,6 +328,9 @@ struct DefaultSolver::Impl {
 
     double run_ip_solve(bool use_warm_start, double setup_seconds,
                         Clock::time_point t_solve_start) {
+        const std::size_t base_refactorizations = kktsystem->solver().refactorizations();
+        const std::size_t base_refinements = kktsystem->solver().refinement_iterations();
+        const std::size_t base_regularizations = kktsystem->solver().dynamic_regularizations();
         detail::info_reset(info);
         auto elapsed_total = [&]() { return setup_seconds + seconds_since(t_solve_start); };
 
@@ -416,9 +410,20 @@ struct DefaultSolver::Impl {
             if (settings.verbose) print_status_line(std::cout, info);
 
             auto cb = callback;
-            if (cb && cb(static_cast<const Info&>(info))) {
-                info.status = SolverStatus::CallbackTerminated;
-                break;
+            if (cb) {
+                bool stop = false;
+                try {
+                    stop = cb(static_cast<const Info&>(info));
+                } catch (...) {
+                    info.status = SolverStatus::CallbackTerminated;
+                    finalize_solve(setup_seconds, t_solve_start, base_refactorizations,
+                                   base_refinements, base_regularizations);
+                    throw;
+                }
+                if (stop) {
+                    info.status = SolverStatus::CallbackTerminated;
+                    break;
+                }
             }
 
             const bool is_done = detail::info_check_termination(info, residuals, settings, iter);

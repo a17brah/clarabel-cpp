@@ -60,8 +60,8 @@ target_include_directories(clarabel
 target_compile_definitions(clarabel
     PUBLIC
         $<$<AND:$<PLATFORM_ID:Windows>,$<CXX_COMPILER_ID:Clang>>:_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH>
-        $<$<PLATFORM_ID:Linux>:_GNU_SOURCE>
     PRIVATE
+        $<$<PLATFORM_ID:Linux>:_GNU_SOURCE>
         CLARABEL_VERSION="${PROJECT_VERSION}"
 )
 target_link_libraries(clarabel PUBLIC Threads::Threads)

@@ -333,7 +333,7 @@ void symmetric_eigenvalues_inplace(Matrix& M, std::vector<double>& out) {
         }
         max_abs = std::max(max_abs, std::abs(diag_val));
         for (std::size_t j = i + 1; j < n; ++j) {
-            const double avg = 0.5 * (M(i, j) + M(j, i));
+            const double avg = 0.5 * M(i, j) + 0.5 * M(j, i);
             if (!std::isfinite(avg)) {
                 std::fill(out.begin(), out.end(), std::numeric_limits<double>::quiet_NaN());
                 return;

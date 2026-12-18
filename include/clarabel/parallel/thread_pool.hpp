@@ -146,8 +146,8 @@ inline CoreTopology detect_core_topology() {
             }
         }
     }
-    // Order one logical CPU per physical core with core 0 placed last so worker
-    // threads 1..(k-1) avoid colliding with the unpinned caller on physical core 0.
+    // Order one logical CPU per physical core with core 0 placed last (used by
+    // the explicit pin_cpus constructor; mask-based pinning uses p_core_*_mask).
     for (std::size_t depth = 0;; ++depth) {
         bool any = false;
         for (std::size_t c = 1; c < by_core.size(); ++c) {
@@ -172,7 +172,9 @@ inline CoreTopology detect_core_topology() {
     };
     std::vector<CpuInfo> infos;
     infos.reserve(logical);
+    unsigned min_freq = std::numeric_limits<unsigned>::max();
     unsigned max_freq = 0;
+    bool has_freq = false;
     for (unsigned cpu = 0; cpu < logical; ++cpu) {
         CpuInfo ci;
         ci.cpu = cpu;
@@ -181,7 +183,10 @@ inline CoreTopology detect_core_topology() {
         {
             std::ifstream f(base + "/cpufreq/base_frequency");
             unsigned freq = 0;
-            if (f >> freq && freq > 0) ci.freq = freq;
+            if (f >> freq && freq > 0) {
+                ci.freq = freq;
+                has_freq = true;
+            }
         }
         {
             std::ifstream f(base + "/topology/physical_package_id");
@@ -193,10 +198,11 @@ inline CoreTopology detect_core_topology() {
             unsigned cid = 0;
             if (f >> cid) ci.core_id = cid;
         }
+        min_freq = std::min(min_freq, ci.freq);
         max_freq = std::max(max_freq, ci.freq);
         infos.push_back(ci);
     }
-    if (infos.empty()) return topo;
+    if (infos.empty() || !has_freq || min_freq == max_freq) return topo;
     std::map<std::pair<unsigned, unsigned>, std::vector<unsigned>> by_core_map;
     for (const auto& ci : infos) {
         if (ci.freq == max_freq) {
@@ -369,8 +375,7 @@ private:
                 (*cx.f)(b, e);
             }
         };
-        launch(nchunks, dynamic ? std::size_t{1} : std::size_t{0}, trampoline, &ctx,
-               static_cast<unsigned>(std::min<std::size_t>(n_, nchunks)));
+        launch(nchunks, dynamic ? std::size_t{1} : std::size_t{0}, trampoline, &ctx);
     }
 
     using WorkFn = void (*)(const void*, unsigned, std::size_t, std::size_t);
@@ -392,18 +397,16 @@ private:
         NestedGuard& operator=(const NestedGuard&) = delete;
     };
 
-    void launch(std::size_t count, std::size_t grain, WorkFn fn, void* ctx,
-                unsigned active_workers) {
+    void launch(std::size_t count, std::size_t grain, WorkFn fn, void* ctx) {
         std::scoped_lock<std::mutex> job_lock(job_mutex_);
         work_ctx_ = ctx;
         work_fn_ = fn;
         count_ = count;
         grain_ = grain;
-        active_n_ = active_workers;
         next_.store(0, std::memory_order_relaxed);
         err_claimed_.store(false, std::memory_order_relaxed);
         eptr_ = nullptr;
-        remaining_.store(active_workers - 1, std::memory_order_relaxed);
+        remaining_.store(n_ - 1, std::memory_order_relaxed);
         epoch_.fetch_add(1, std::memory_order_release);
         epoch_.notify_all();
 
@@ -445,7 +448,7 @@ private:
                 invoke(tid, i, e);
             }
         }
-        const std::size_t chunk = (count_ + active_n_ - 1) / active_n_;
+        const std::size_t chunk = (count_ + n_ - 1) / n_;
         const std::size_t start = tid * chunk;
         const std::size_t end = start + chunk < count_ ? start + chunk : count_;
         if (start >= end) return;
@@ -467,11 +470,9 @@ private:
             }
             seen = g;
             if (shutdown_.load(std::memory_order_relaxed)) return;
-            if (tid < active_n_) {
-                run_range(tid);
-                if (remaining_.fetch_sub(1, std::memory_order_release) == 1) {
-                    remaining_.notify_all();
-                }
+            run_range(tid);
+            if (remaining_.fetch_sub(1, std::memory_order_release) == 1) {
+                remaining_.notify_all();
             }
         }
     }
@@ -515,7 +516,6 @@ private:
     WorkFn work_fn_{nullptr};
     std::size_t count_{0};
     std::size_t grain_{0};
-    unsigned active_n_{1};
     std::atomic<bool> shutdown_{false};
     alignas(64) std::atomic<std::size_t> next_{0};
     alignas(64) std::atomic<bool> err_claimed_{false};
