@@ -93,6 +93,7 @@ struct ProblemData {
     void clear_normb() { normb.reset(); }
     bool is_presolved() const { return presolver.has_value(); }
     bool is_dropped_zeros() const { return dropped_zeros != 0; }
+    std::size_t user_constraints() const { return presolver.has_value() ? presolver->mfull() : m; }
 };
 
 // ---------------------------------------------------------------------------

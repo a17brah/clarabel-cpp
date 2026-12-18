@@ -518,7 +518,7 @@ struct DefaultSolver::Impl {
                                                     std::span<const double> s,
                                                     std::span<const double> z) {
         const std::size_t n_user = data.n;
-        const std::size_t m_user = data.presolver.has_value() ? data.presolver->mfull() : data.m;
+        const std::size_t m_user = data.user_constraints();
         if (x.size() != n_user) {
             return std::unexpected(SolverError(SolverErrorCode::BadInputData,
                                                "incompatible dimension for warm-start x"));
@@ -886,7 +886,7 @@ std::expected<DefaultSolver, SolverError> DefaultSolver::create(
     }
     impl->info.linsolver = impl->kktsystem->solver().linear_solver_info();
 
-    const std::size_t m_user = impl->data.presolver.has_value() ? impl->data.presolver->mfull() : m;
+    const std::size_t m_user = impl->data.user_constraints();
     impl->solution = Solution{};
     impl->solution.x.assign(n, 0.0);
     impl->solution.z.assign(m_user, 0.0);
@@ -993,7 +993,7 @@ std::size_t DefaultSolver::num_variables() const {
     return impl_->data.n;
 }
 std::size_t DefaultSolver::num_constraints() const {
-    return impl_->data.presolver.has_value() ? impl_->data.presolver->mfull() : impl_->data.m;
+    return impl_->data.user_constraints();
 }
 
 }  // namespace clarabel
